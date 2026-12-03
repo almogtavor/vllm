@@ -251,8 +251,8 @@ class KVCacheManager:
                     request.block_hashes, max_cache_hit_length
                 )
             )
-            request.prefix_hit_sources = None
-            miss_tokens = 0  # hybrid coordinators have no block_size
+            request.prefix_hit_sources = request.span_swa_floor = None
+            miss_tokens = 0
 
         if self.log_stats:
             assert self.prefix_cache_stats is not None
@@ -374,6 +374,7 @@ class KVCacheManager:
 
         # SPANS: PIC-hit and MISS blocks a gap will recompute; reserve+swap them below.
         swap_indices = self._span_swap_indices(request, span_gaps)
+        num_swap_blocks = len(swap_indices) * len(self.coordinator.single_type_managers)
 
         if new_computed_blocks is not None:
             new_computed_block_list = new_computed_blocks.blocks
@@ -389,6 +390,16 @@ class KVCacheManager:
             num_local_computed_tokens + num_external_computed_tokens,
             self.max_model_len,
         )
+        # SPANS: span repairs read sliding-window blocks from the floor on
+        floor = request.span_swa_floor
+        if (
+            num_external_computed_tokens
+            or request.num_computed_tokens >= request.num_prompt_tokens
+        ):
+            floor = None
+
+        def skip(n: int) -> int:
+            return n if floor is None else min(n, floor)
 
         watermark_blocks = 0
         # The watermark is applied to waiting/preempted requests only, and only
@@ -408,12 +419,12 @@ class KVCacheManager:
                 num_tokens=full_num_tokens,
                 new_computed_blocks=new_computed_block_list,
                 num_encoder_tokens=num_encoder_tokens,
-                total_computed_tokens=total_computed_tokens,
+                total_computed_tokens=skip(total_computed_tokens),
                 num_tokens_main_model=full_num_tokens,
                 apply_admission_cap=True,
             )
             required_blocks = (
-                num_blocks_to_allocate + len(swap_indices) + watermark_blocks
+                num_blocks_to_allocate + num_swap_blocks + watermark_blocks
             )
             if required_blocks > self.block_pool.get_num_free_blocks():
                 return None
@@ -430,7 +441,7 @@ class KVCacheManager:
         # Should call this function before allocating new blocks to reduce
         # the number of evicted blocks.
         self.coordinator.remove_skipped_blocks(
-            request.request_id, total_computed_tokens
+            request.request_id, skip(total_computed_tokens)
         )
 
         num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
@@ -438,15 +449,16 @@ class KVCacheManager:
             num_tokens=num_tokens_need_slot,
             new_computed_blocks=new_computed_block_list,
             num_encoder_tokens=num_encoder_tokens,
-            total_computed_tokens=num_local_computed_tokens
-            + num_external_computed_tokens,
+            total_computed_tokens=skip(
+                num_local_computed_tokens + num_external_computed_tokens
+            ),
             num_tokens_main_model=num_tokens_main_model,
         )
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.
         available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
-        required_blocks = num_blocks_to_allocate + len(swap_indices) + watermark_blocks
+        required_blocks = num_blocks_to_allocate + num_swap_blocks + watermark_blocks
         if required_blocks > available_blocks:
             # Cannot allocate new blocks
             return None
@@ -460,7 +472,7 @@ class KVCacheManager:
             self.coordinator.allocate_new_computed_blocks(
                 request_id=request.request_id,
                 new_computed_blocks=new_computed_block_list,
-                num_local_computed_tokens=num_local_computed_tokens,
+                num_local_computed_tokens=skip(num_local_computed_tokens),
                 num_external_computed_tokens=num_external_computed_tokens,
             )
 
@@ -492,12 +504,17 @@ class KVCacheManager:
         if swap_indices:
             # SPANS: fresh pd-keyed blocks for the gap recompute; the shared
             # warmed (pic) blocks are left untouched for other prefixes.
-            manager = self.coordinator.single_type_managers[0]
-            hold = [] if envs.VLLM_V1_SPANS_SHIFT_DUMP else None
-            bs = self.coordinator.block_size  # type: ignore[attr-defined]
-            fresh = manager.swap_blocks_for_gap_recompute(  # type: ignore[attr-defined]
-                request.request_id, swap_indices, hold
+            hold: list[KVCacheBlock] | None = (
+                [] if envs.VLLM_V1_SPANS_SHIFT_DUMP else None
             )
+            bs = self.coordinator.block_size  # type: ignore[attr-defined]
+            fresh_per_group = [
+                m.swap_blocks_for_gap_recompute(
+                    request.request_id, swap_indices, hold if g == 0 else None
+                )
+                for g, m in enumerate(self.coordinator.single_type_managers)
+            ]
+            fresh = fresh_per_group[0]
             if hold is not None:
                 # SPANSHIFT: blind copies stay alive until the next schedule()
                 self.spanshift_held.extend(hold)
@@ -525,7 +542,8 @@ class KVCacheManager:
                     else request.block_hashes[i]
                     for i in swap_indices
                 ]
-                self.block_pool.cache_blocks_under_hashes(fresh, hashes, 0)
+                for g, blocks in enumerate(fresh_per_group):
+                    self.block_pool.cache_blocks_under_hashes(blocks, hashes, g)
 
         return self.create_kv_cache_blocks(new_blocks)
 

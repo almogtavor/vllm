@@ -4005,3 +4005,82 @@ def test_pin_blocks_survive_eviction(monkeypatch):
     pool.get_new_blocks(4)
     assert [b.block_hash is not None for b in blocks] == [True] * 4 + [False] * 2
     assert pool.get_cached_block(req.block_hashes[0], [0]) == [blocks[0]]
+
+
+@pytest.mark.spans
+def test_span_lookup_hybrid_sliding_window(monkeypatch):
+    """SPANS on a full + sliding-window model: sliding groups look up only blocks a
+    recompute reads, a needed sliding-window miss turns MISS in every group, and the
+    blocks from the floor on stay held while the prompt runs."""
+    import vllm.envs as envs
+    from vllm.v1.core.kv_cache_utils import PrefixHitSource
+
+    monkeypatch.setattr(envs, "VLLM_V1_SPANS_ENABLED", True)
+    monkeypatch.delenv("VLLM_PREFIX_CACHE_RETENTION_INTERVAL", raising=False)
+    bs = 16
+    manager = make_kv_cache_manager(
+        make_kv_cache_config_hybrid_model(bs, 64, sliding_window_blocks=2),
+        max_model_len=8192,
+        hash_block_size=bs,
+    )
+    assert manager.coordinator.supports_dual_cache_hit()
+    D, P, M = PrefixHitSource.PD, PrefixHitSource.PIC, PrefixHitSource.MISS
+
+    def req(rid):
+        # 5 prefix blocks, a 3-block span, then one suffix token
+        sp = SamplingParams(max_tokens=17, extra_args={"span_starts": [5 * bs]})
+        sp.update_from_generation_config({}, eos_token_id=100)
+        return Request(
+            request_id=rid,
+            prompt_token_ids=list(range(8 * bs + 1)),
+            sampling_params=sp,
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(bs, sha256),
+        )
+
+    warm = req("warm")
+    blocks, n = manager.get_computed_blocks(warm)
+    manager.allocate_slots(warm, warm.num_tokens - n, n, blocks)
+    warm_swa = list(manager.coordinator.single_type_managers[1].req_to_blocks["warm"])
+    manager.free(warm)
+
+    # the span is cached only under its plain key, so it hits as PIC
+    r = req("r")
+    blocks, n = manager.get_computed_blocks(r)
+    assert n == 8 * bs and r.prefix_hit_sources == [D] * 5 + [P] * 3
+    full, swa1, swa2 = blocks.blocks
+    assert not any(b.is_null for b in full)
+    # window 32 = 2 blocks: prefix blocks 3 and 4 feed the span's recompute
+    for swa in (swa1, swa2):
+        assert [b.is_null for b in swa] == [True] * 3 + [False] * 5
+    assert r.span_swa_floor == 5 * bs
+    manager.allocate_slots(r, r.num_tokens - n, n, blocks)
+    held = manager.coordinator.single_type_managers[1].req_to_blocks["r"]
+    assert [b.is_null for b in held[:8]] == [True] * 3 + [False] * 5
+    manager.free(r)
+
+    # a needed block the sliding group lost is recomputed in every group
+    manager.block_pool._maybe_evict_cached_block(warm_swa[6])
+    r2 = req("r2")
+    blocks, n = manager.get_computed_blocks(r2)
+    assert r2.prefix_hit_sources == [D] * 5 + [P, M, P]
+    assert all(g[6].is_null for g in blocks.blocks)
+
+
+@pytest.mark.spans
+def test_remove_skipped_blocks_passes_interleaved_nulls():
+    """The sliding-window cursor frees held blocks that sit behind span-lookup nulls."""
+    bs = 16
+    manager = make_kv_cache_manager(
+        make_kv_cache_config_hybrid_model(bs, 32, sliding_window_blocks=1),
+        max_model_len=8192,
+        hash_block_size=bs,
+    )
+    swa = manager.coordinator.single_type_managers[1]
+    null = manager.block_pool.null_block
+    real = manager.block_pool.get_new_blocks(3)
+    swa.req_to_blocks["x"] = [null, real[0], null, real[1], real[2]]
+    free = manager.block_pool.get_num_free_blocks()
+    swa.remove_skipped_blocks("x", 5 * bs)
+    assert swa.req_to_blocks["x"][:4] == [null] * 4
+    assert manager.block_pool.get_num_free_blocks() == free + 2

@@ -130,6 +130,8 @@ class Request:
         # ranges where the dual pd/pic lookup applies, and the per-block hit
         # sources of the latest dual lookup.
         self.pd_block_hashes: list[BlockHash] = []
+        # SPANS: sliding-window groups hold blocks from this token on (prompt only)
+        self.span_swa_floor: int | None = None
         self.pic_token_ranges: list[tuple[int, int | None]] = []
         self.prefix_hit_sources: list[PrefixHitSource] | None = None
         self.pending_span_gaps: list[tuple[int, int]] = []
