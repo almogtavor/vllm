@@ -520,9 +520,7 @@ def test_spanfuse_otf_warm_then_probe(monkeypatch):
             get_blocks=MagicMock(return_value=blocks),
             block_pool=pool,
             coordinator=SimpleNamespace(
-                single_type_managers=[
-                    SimpleNamespace(req_to_blocks={"gap_test": [f"b{i}" for i in range(11)]})
-                ]
+                get_blocks=lambda rid: ([f"b{i}" for i in range(11)],)
             ),
         ),
     )
@@ -615,9 +613,7 @@ def test_spanfuse_seed_encodes_in_context_under_plain_key(monkeypatch):
             get_blocks=MagicMock(return_value=blocks),
             block_pool=pool,
             coordinator=SimpleNamespace(
-                single_type_managers=[
-                    SimpleNamespace(req_to_blocks={"gap_test": [f"b{i}" for i in range(11)]})
-                ]
+                get_blocks=lambda rid: ([f"b{i}" for i in range(11)],)
             ),
         ),
     )

@@ -2706,7 +2706,11 @@ class GPUModelRunner(
         slot_mapping_gid_0 = slot_mappings[0]
 
         if self.qcfuse_capturer is not None:
-            self.qcfuse_capturer.begin_step(block_table_gid_0, self._qcfuse_descs)
+            # SPANS: capture reads full-attention layers; sliding groups may come first
+            gid = self._get_attention_kv_cache_gid()
+            self.qcfuse_capturer.begin_step(
+                _get_block_table(gid) if gid else block_table_gid_0, self._qcfuse_descs
+            )
 
         if not hasattr(self, "rotate"):
             # layers list, for both standard and Llama4-style model structures

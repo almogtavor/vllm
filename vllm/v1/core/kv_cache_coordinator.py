@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from typing import NamedTuple
 
 from vllm import envs
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
@@ -18,6 +19,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     FullAttentionManager,
     SingleTypeKVCacheManager,
+    SlidingWindowManager,
     get_manager_for_kv_cache_spec,
 )
 from vllm.v1.kv_cache_interface import (
@@ -366,6 +368,120 @@ class KVCacheCoordinator(ABC):
         for manager in self.single_type_managers:
             manager.new_step_starts()
 
+    def supports_dual_cache_hit(self) -> bool:
+        """SPANS: the span lookup needs one block size in every group,
+        full-attention and sliding-window groups only (at least one full),
+        no CP and no EAGLE."""
+        ms = self.single_type_managers
+        return (
+            any(isinstance(m, FullAttentionManager) for m in ms)
+            and all(
+                isinstance(m, (FullAttentionManager, SlidingWindowManager)) for m in ms
+            )
+            and len({m.block_size for m in ms}) == 1
+            and all(m.dcp_world_size * m.pcp_world_size == 1 for m in ms)
+            and not self.eagle_group_ids
+        )
+
+    def find_longest_cache_hit_dual(
+        self,
+        request: Request,
+        max_cache_hit_length: int,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int, list[PrefixHitSource]]:
+        """SPANS: `find_longest_cache_hit`, but a block at or after the first
+        span start is looked up under its position-dependent (pd) key first,
+        falling back to its plain key (labeled PIC: its KV may not match this
+        prefix); also returns each block's hit source.
+        Misses before the last hit become null MISS placeholders.
+        Sliding-window groups need a block only when it is PIC or a recomputed
+        block (PIC, MISS or the suffix) lies within its window; a needed block
+        they miss turns MISS in every group."""
+        ms = self.single_type_managers
+        full = [i for i, m in enumerate(ms) if isinstance(m, FullAttentionManager)]
+        swa = [i for i, m in enumerate(ms) if isinstance(m, SlidingWindowManager)]
+        null = self.block_pool.null_block
+        bs = ms[0].block_size
+        assert request.span_starts
+        first = min(request.span_starts)
+        computed: list[list[KVCacheBlock]] = [[] for _ in ms]
+        sources: list[PrefixHitSource] = []
+        keys: list[BlockHash | None] = []
+        for i in range(min(max_cache_hit_length // bs, len(request.block_hashes))):
+            in_span = i * bs >= first
+            key, blocks, source = None, None, PrefixHitSource.PD
+            if in_span and i < len(request.pd_block_hashes):
+                key = request.pd_block_hashes[i]
+                blocks = self.block_pool.get_cached_block(key, full)
+            if blocks is None:
+                key = request.block_hashes[i]
+                blocks = self.block_pool.get_cached_block(key, full)
+                if in_span:
+                    source = PrefixHitSource.PIC
+            if blocks is None:
+                # a miss no longer ends the walk: hits behind it are kept
+                key, blocks, source = None, [null] * len(full), PrefixHitSource.MISS
+            for g, blk in zip(full, blocks):
+                computed[g].append(blk)
+            for g in swa:
+                computed[g].append(null)
+            sources.append(source)
+            keys.append(key)
+
+        def miss(b: int) -> None:
+            for c in computed:
+                c[b] = null
+            sources[b], keys[b] = PrefixHitSource.MISS, None
+
+        reach = max(
+            (
+                cdiv(m.sliding_window - 1, bs)
+                for m in ms
+                if isinstance(m, SlidingWindowManager)
+            ),
+            default=0,
+        )
+        changed = True
+        while changed:
+            changed = False
+            if request.spanfuse_seed:
+                # a span whose hits stop inside it (a shared header) is cold: seed it
+                for s, e in request.pic_token_ranges:
+                    end = min(len(sources), (e or request.num_tokens) // bs)
+                    if s // bs < end and sources[end - 1] == PrefixHitSource.MISS:
+                        for b in range(s // bs, end):
+                            if sources[b] != PrefixHitSource.MISS:
+                                miss(b)
+            while sources and sources[-1] == PrefixHitSource.MISS:
+                for c in computed:
+                    c.pop()
+                sources.pop()
+                keys.pop()
+            if not swa:
+                break
+            # right to left: the nearest block at or after b + 1 that is recomputed
+            nxt = len(sources)
+            for b in range(len(sources) - 1, -1, -1):
+                src = sources[b]
+                if src != PrefixHitSource.MISS and computed[swa[0]][b].is_null and (
+                    src == PrefixHitSource.PIC or nxt - b <= reach
+                ):
+                    key = keys[b]
+                    assert key is not None
+                    blocks = self.block_pool.get_cached_block(key, swa)
+                    if blocks is None:
+                        miss(b)
+                        changed = True
+                    else:
+                        for g, blk in zip(swa, blocks):
+                            computed[g][b] = blk
+                if sources[b] != PrefixHitSource.PD:
+                    nxt = b
+        if swa:
+            # SPANS: sliding-window blocks from here on stay held while the prompt runs
+            src_nonpd = [b for b, s in enumerate(sources) if s != PrefixHitSource.PD]
+            request.span_swa_floor = src_nonpd[0] * bs if src_nonpd else None
+        return tuple(computed), len(sources) * bs, sources
+
 
 class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
     """
@@ -488,59 +604,6 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
         )
         return hit_blocks, len(hit_blocks[0]) * self.block_size
 
-    def supports_dual_cache_hit(self) -> bool:
-        return (
-            isinstance(self.single_type_managers[0], FullAttentionManager)
-            and self.dcp_world_size * self.pcp_world_size == 1
-            and not self.eagle_group_ids
-        )
-
-    def find_longest_cache_hit_dual(
-        self,
-        request: Request,
-        max_cache_hit_length: int,
-    ) -> tuple[tuple[list[KVCacheBlock], ...], int, list[PrefixHitSource]]:
-        """SPANS: `find_longest_cache_hit`, but a block at or after the first
-        span start is looked up under its position-dependent (pd) key first,
-        falling back to its plain key (labeled PIC: its KV may not match this
-        prefix); also returns each block's hit source.
-        Misses before the last hit become null MISS placeholders."""
-        bs = self.block_size
-        assert request.span_starts
-        first = min(request.span_starts)
-        computed: list[KVCacheBlock] = []
-        sources: list[PrefixHitSource] = []
-        for i in range(min(max_cache_hit_length // bs, len(request.block_hashes))):
-            in_span = i * bs >= first
-            block = None
-            source = PrefixHitSource.PD
-            if in_span and i < len(request.pd_block_hashes):
-                block = self.block_pool.get_cached_block(
-                    request.pd_block_hashes[i], [0]
-                )
-            if block is None:
-                block = self.block_pool.get_cached_block(request.block_hashes[i], [0])
-                if in_span:
-                    source = PrefixHitSource.PIC
-            if block is None:
-                # a miss no longer ends the walk: hits behind it are kept
-                computed.append(self.block_pool.null_block)
-                sources.append(PrefixHitSource.MISS)
-                continue
-            computed.append(block[0])
-            sources.append(source)
-        if request.spanfuse_seed:
-            # a span whose hits stop inside it (a shared tool-call header) is cold: seed all of it
-            for s, e in request.pic_token_ranges:
-                blk = range(s // bs, min(len(sources), (e or request.num_tokens) // bs))
-                if blk and sources[blk[-1]] == PrefixHitSource.MISS:
-                    for b in blk:
-                        computed[b], sources[b] = self.block_pool.null_block, PrefixHitSource.MISS
-        while sources and sources[-1] == PrefixHitSource.MISS:
-            computed.pop()
-            sources.pop()
-        return (computed,), len(computed) * bs, sources
-
 
 class SpecGroup(NamedTuple):
     """KV cache groups that share one spec, batched together for a single
@@ -601,6 +664,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         ), "block_size must be divisible by hash_block_size"
         assert dcp_world_size == 1, "DCP not support hybrid attn now."
         assert pcp_world_size == 1, "PCP not support hybrid attn now."
+        # SPANS: the span lookup's block size (it requires one size in every group)
+        self.block_size = self.scheduler_block_size
         self.verify_and_split_kv_cache_groups()
 
     def verify_and_split_kv_cache_groups(self) -> None:
