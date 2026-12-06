@@ -68,3 +68,18 @@ def test_noclip_keeps_the_old_overflow():
     # VLLM_V1_SPANS_LB_NOCLIP knock-in: same regions as before the clip
     regions = compute_span_lb_regions([B, 4 * B, 8 * B], [6 * B, 10 * B], 5 * B, False)
     assert regions == [(B, 4 * B, B), (4 * B, 6 * B, 4 * B), (8 * B, 5 * B, 8 * B)]
+
+
+def test_cold_parent_prefill_reads_full_context():
+    # a cold span the parent encodes itself (no warm-up ran) must see the context
+    from types import SimpleNamespace as NS
+
+    from vllm.v1.worker.gpu_model_runner import SPANS_FULLQ, _span_full
+
+    base = dict(is_gap_recompute=False, is_spanfuse_probe=False, spans_virtual=False)
+    assert _span_full(NS(**base)) == SPANS_FULLQ
+    gap = NS(**{**base, "is_gap_recompute": True, "spans_virtual": True})
+    assert _span_full(gap) == SPANS_FULLQ
+    assert _span_full(NS(**{**base, "spans_virtual": True})) == 0
+    probe = NS(**{**base, "is_spanfuse_probe": True, "spans_virtual": True})
+    assert _span_full(probe) == 0
