@@ -485,6 +485,12 @@ def _spill_source(req, req_len: int) -> str:
     return "other"
 
 
+def _span_full(req) -> int:
+    """SPANS: own prefill reads full context; virtual warm-ups and probes stay local."""
+    in_ctx = req.is_gap_recompute or not (req.is_spanfuse_probe or req.spans_virtual)
+    return SPANS_FULLQ if in_ctx else 0
+
+
 def _span_lb_geom(req) -> tuple | None:
     """SPANS: (sorted starts, unclipped ends, gap flag, first raw-K start) or None."""
     sp = req.sampling_params
@@ -501,7 +507,7 @@ def _span_lb_geom(req) -> tuple | None:
         nxt = starts[j + 1] if j + 1 < len(starts) else inf
         ends.append(min(nxt, crosses[k] if k < len(crosses) else inf))
     raw = next((s for s, e in zip(starts, ends) if 0 < s < e), inf)
-    return starts, ends, SPANS_FULLQ if req.is_gap_recompute else 0, raw
+    return starts, ends, _span_full(req), raw
 
 
 def _paint_span_lb(geom, a: int, b: int, out: np.ndarray, off: int) -> bool:
@@ -1419,6 +1425,7 @@ class GPUModelRunner(
                 spanfuse_window=getattr(new_req_data, "spanfuse_window", 0),
                 spanfuse_query_rows=getattr(new_req_data, "spanfuse_query_rows", 0),
                 spanfuse_probe_lb=getattr(new_req_data, "spanfuse_probe_lb", -1),
+                spans_virtual=getattr(new_req_data, "parent_req_id", None) is not None,
             )
             self.requests[req_id] = req_state
             self.late_interaction_runner.register_request(req_id, pooling_params)
@@ -2228,7 +2235,7 @@ class GPUModelRunner(
                     continue
                 req_start, req_len = int(req_kv_starts[i]), int(seq_lens_arr[i])
                 # a gap recompute keeps span-local K but reads full context
-                full = SPANS_FULLQ if req.is_gap_recompute else 0
+                full = _span_full(req)
                 for arr, clip in ((attn_lb, not noclip), (alt_lb, noclip)):
                     if arr is None:
                         continue
