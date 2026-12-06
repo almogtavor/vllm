@@ -301,24 +301,26 @@ def _schedule_spanfuse_otf_warm(
         if blocks is None:
             request.spanfuse_otf_warmed = False
             return None
-        manager = sched.kv_cache_manager.coordinator.single_type_managers[0]
-        req_blocks = manager.req_to_blocks[request.request_id]
+        group_blocks = sched.kv_cache_manager.coordinator.get_blocks(request.request_id)
         first = min(request.span_starts)
         idx = range(num_computed_tokens // bs, end // bs)
-        sched.kv_cache_manager.block_pool.cache_blocks_under_hashes(
-            [req_blocks[b] for b in idx],
-            [
-                request.pd_block_hashes[b]
-                if b * bs >= first and not seed
-                else request.block_hashes[b]
-                for b in idx
-            ],
-            0,
-        )
+        hashes = [
+            request.pd_block_hashes[b]
+            if b * bs >= first and not seed
+            else request.block_hashes[b]
+            for b in idx
+        ]
+        for g, req_blocks in enumerate(group_blocks):
+            sched.kv_cache_manager.block_pool.cache_blocks_under_hashes(
+                [req_blocks[b] for b in idx], hashes, g
+            )
         if seed:
             pool = sched.kv_cache_manager.block_pool
             pool.pin_blocks(
-                req_blocks[b] for s, e in spans for b in range(s // bs, e // bs)
+                req_blocks[b]
+                for req_blocks in group_blocks
+                for s, e in spans
+                for b in range(s // bs, e // bs)
             )
         if seed and prefix_exact:
             # a block hash shared by two spans here resolves to the first one's copy
@@ -372,13 +374,15 @@ def _schedule_spanfuse_otf_warm(
     if blocks is None:
         request.spanfuse_otf_warmed = False
         return None
-    manager = sched.kv_cache_manager.coordinator.single_type_managers[0]
-    req_blocks = manager.req_to_blocks[request.request_id]
     idx = [b for s, e in spans for b in range(s // bs, e // bs)]
-    sched.kv_cache_manager.block_pool.cache_blocks_under_hashes(
-        [req_blocks[b] for b in idx], [request.block_hashes[b] for b in idx], 0
-    )
-    sched.kv_cache_manager.block_pool.pin_blocks(req_blocks[b] for b in idx)
+    pool = sched.kv_cache_manager.block_pool
+    for g, req_blocks in enumerate(
+        sched.kv_cache_manager.coordinator.get_blocks(request.request_id)
+    ):
+        pool.cache_blocks_under_hashes(
+            [req_blocks[b] for b in idx], [request.block_hashes[b] for b in idx], g
+        )
+        pool.pin_blocks(req_blocks[b] for b in idx)
     logger.info(
         "SpanFuse: %d cold spans (%d tokens) warmed on the fly in %s%s",
         len(spans),

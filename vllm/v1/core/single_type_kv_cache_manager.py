@@ -84,6 +84,8 @@ class SingleTypeKVCacheManager(ABC):
         # This is only used to track the RUNNING requests, we do not track the
         # data for preempted ones.
         self.num_cached_block: dict[str, int] = {}
+        # {req_id: blocks below this index are all null} (remove_skipped_blocks)
+        self.num_nulled_blocks: dict[str, int] = {}
 
         self.kv_cache_group_id = kv_cache_group_id
         self._null_block = block_pool.null_block
@@ -307,6 +309,26 @@ class SingleTypeKVCacheManager(ABC):
                 self.new_block_ids.extend(b.block_id for b in new_blocks)
             return new_blocks
 
+    def swap_blocks_for_gap_recompute(
+        self,
+        request_id: str,
+        block_indices: Sequence[int],
+        hold: list[KVCacheBlock] | None = None,
+    ) -> list[KVCacheBlock]:
+        """SPANS: replace PIC-hit blocks a gap recompute will fully rewrite
+        with fresh blocks, releasing the shared blocks' refs (into `hold`, when
+        given, so the worker can still read them this step)."""
+        req_blocks = self.req_to_blocks[request_id]
+        fresh_blocks = self.block_pool.get_new_blocks(len(block_indices))
+        for idx, fresh in zip(block_indices, fresh_blocks):
+            if hold is None:
+                self.block_pool.free_blocks([req_blocks[idx]])
+            else:
+                hold.append(req_blocks[idx])
+            req_blocks[idx] = fresh
+            self.new_block_ids.append(fresh.block_id)
+        return fresh_blocks
+
     def take_new_block_ids(self) -> list[int]:
         """Drain and return block IDs allocated since the last call."""
         ids = self.new_block_ids
@@ -394,6 +416,7 @@ class SingleTypeKVCacheManager(ABC):
         # Default to [] in case a request is freed (aborted) before alloc.
         req_blocks = self.req_to_blocks.pop(request_id, [])
         self.num_cached_block.pop(request_id, None)
+        self.num_nulled_blocks.pop(request_id, None)
         return req_blocks
 
     def free(self, request_id: str) -> None:
@@ -512,12 +535,12 @@ class SingleTypeKVCacheManager(ABC):
         removed_uncached_blocks: list[KVCacheBlock] = []
         # Because the block starts from index 0, the num_skipped_block-th block
         # corresponds to index num_skipped_blocks - 1.
-        for i in range(num_skipped_blocks - 1, -1, -1):
+        lo = self.num_nulled_blocks.get(request_id, 0)
+        for i in range(num_skipped_blocks - 1, lo - 1, -1):
             if blocks[i] == self._null_block:
-                # If the block is already a null block, the blocks before it
-                # should also have been set to null blocks by the previous calls
-                # to this function.
-                break
+                # SPANS: a span lookup leaves nulls between held blocks, so a null
+                # does not end the run; the cursor keeps the scan amortized O(1)
+                continue
             if blocks[i].block_hash is None:
                 removed_uncached_blocks.append(blocks[i])
             else:
@@ -526,6 +549,7 @@ class SingleTypeKVCacheManager(ABC):
         # `prepend=True` makes uncached scratch blocks the next allocation
         # candidates, while cached blocks stay behind them as best-effort
         # prefix-cache entries.
+        self.num_nulled_blocks[request_id] = max(lo, num_skipped_blocks)
         self.block_pool.free_blocks(removed_cached_blocks)
         self.block_pool.free_blocks(removed_uncached_blocks, prepend=True)
 
@@ -596,26 +620,6 @@ class FullAttentionManager(SingleTypeKVCacheManager):
             for computed in computed_blocks:
                 computed.pop()
         return computed_blocks
-
-    def swap_blocks_for_gap_recompute(
-        self,
-        request_id: str,
-        block_indices: Sequence[int],
-        hold: list[KVCacheBlock] | None = None,
-    ) -> list[KVCacheBlock]:
-        """SPANS: replace PIC-hit blocks a gap recompute will fully rewrite
-        with fresh blocks, releasing the shared blocks' refs (into `hold`, when
-        given, so the worker can still read them this step)."""
-        req_blocks = self.req_to_blocks[request_id]
-        fresh_blocks = self.block_pool.get_new_blocks(len(block_indices))
-        for idx, fresh in zip(block_indices, fresh_blocks):
-            if hold is None:
-                self.block_pool.free_blocks([req_blocks[idx]])
-            else:
-                hold.append(req_blocks[idx])
-            req_blocks[idx] = fresh
-            self.new_block_ids.append(fresh.block_id)
-        return fresh_blocks
 
     def get_num_common_prefix_blocks(self, running_request_id: str) -> int:
         blocks = self.req_to_blocks[running_request_id]
@@ -812,6 +816,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             self.block_pool.free_blocks(cached_blocks)
             self.block_pool.free_blocks(uncached_blocks, prepend=True)
         self.num_cached_block.pop(request_id, None)
+        self.num_nulled_blocks.pop(request_id, None)
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """
