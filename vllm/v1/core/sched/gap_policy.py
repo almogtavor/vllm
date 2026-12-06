@@ -9,8 +9,10 @@ came from (local prefix cache, external connector, or both).
 """
 
 from abc import ABC, abstractmethod
+from bisect import bisect_right
 from collections import Counter
 from dataclasses import replace
+from itertools import accumulate
 from typing import TYPE_CHECKING
 
 from vllm import envs
@@ -352,14 +354,17 @@ def _schedule_spanfuse_otf_warm(
         request_queue.pop_request()
         step_skipped_waiting.prepend_request(request)
         return token_budget - work
-    work = sum(e - s for s, e in spans)
-    if work > sched.max_num_scheduled_tokens:
+    # warm the leading spans that fit one step; the next lookup sees them as hits
+    cum = list(accumulate(e - s for s, e in spans))
+    n = bisect_right(cum, sched.max_num_scheduled_tokens)
+    if n == 0:
         logger.warning(
             "SpanFuse: on-the-fly warm-up of %d tokens too large for %s",
-            work,
+            cum[0],
             request.request_id,
         )
         return NO_SPAN_GAPS
+    more, spans, work = n < len(spans), spans[:n], cum[n - 1]
     if work > token_budget:
         request.spanfuse_otf_warmed = False
         return None
@@ -402,6 +407,7 @@ def _schedule_spanfuse_otf_warm(
         nrd.is_gap_recompute = False  # span-local, as the plain key promises
     # the scheduler frees the blocks and runs a fresh lookup on the next step
     request.spanfuse_state = "otf"
+    request.spanfuse_otf_warmed = not more
     request_queue.pop_request()
     step_skipped_waiting.prepend_request(request)
     return token_budget - work
