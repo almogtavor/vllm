@@ -4005,6 +4005,9 @@ def test_pin_blocks_survive_eviction(monkeypatch):
     pool.get_new_blocks(4)
     assert [b.block_hash is not None for b in blocks] == [True] * 4 + [False] * 2
     assert pool.get_cached_block(req.block_hashes[0], [0]) == [blocks[0]]
+    # a short admission unpins idle pins, oldest first, never one of `keep`
+    assert pool.free_after_unpin(2, keep=blocks[:1]) == 2
+    assert list(pool.pinned_block_ids) == [blocks[0].block_id, blocks[3].block_id]
 
 
 @pytest.mark.spans

@@ -182,7 +182,7 @@ class BlockPool:
 
         self.metrics_collector = metrics_collector
         # SPANS: ids of shared span blocks the pool holds a reference on
-        self.pinned_block_ids: set[int] = set()
+        self.pinned_block_ids: dict[int, None] = {}
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -228,10 +228,8 @@ class BlockPool:
             self.cached_block_hash_to_block.insert(block_hash_with_group_id, blk)
 
     def pin_blocks(self, blocks: Iterable[KVCacheBlock]) -> int:
-        """SPANS: hold one pool reference on shared span blocks, so they never
-        reach the free queue and are never evicted. Returns the number pinned."""
-        # ceiling: pins are never released, so past this share of the pool span
-        # blocks stay evictable; upgrade path is LRU among the pinned blocks
+        """SPANS: hold one pool reference on shared span blocks, so they are
+        evicted last (see free_after_unpin). Returns the number pinned."""
         cap = int(envs.VLLM_V1_SPANS_PIN_FRACTION * (self.num_gpu_blocks - 1))
         pinned = 0
         for blk in blocks:
@@ -249,9 +247,26 @@ class BlockPool:
             if blk.ref_cnt == 0:
                 self.free_block_queue.remove(blk)
             blk.ref_cnt += 1
-            self.pinned_block_ids.add(blk.block_id)
+            self.pinned_block_ids[blk.block_id] = None
             pinned += 1
         return pinned
+
+    def free_after_unpin(self, need: int, keep: Iterable[KVCacheBlock] = ()) -> int:
+        """SPANS: free block count, after unpinning idle span blocks (oldest pin
+        first, none of `keep`) when fewer than `need` blocks are free."""
+        short = need - self.get_num_free_blocks()
+        if short > 0 and self.pinned_block_ids:
+            keep_ids = {b.block_id for b in keep}
+            # ceiling: linear scan of the pins on every short admission; upgrade path is a separate idle list
+            idle = [
+                self.blocks[i]
+                for i in self.pinned_block_ids
+                if self.blocks[i].ref_cnt == 1 and i not in keep_ids
+            ][:short]
+            for blk in idle:
+                del self.pinned_block_ids[blk.block_id]
+            self.free_blocks(idle)
+        return self.get_num_free_blocks()
 
     def cache_full_blocks(
         self,
