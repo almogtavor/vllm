@@ -426,7 +426,9 @@ class KVCacheManager:
             required_blocks = (
                 num_blocks_to_allocate + num_swap_blocks + watermark_blocks
             )
-            if required_blocks > self.block_pool.get_num_free_blocks():
+            if required_blocks > self.block_pool.free_after_unpin(
+                required_blocks, (b for g in new_computed_block_list for b in g)
+            ):
                 return None
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
@@ -457,8 +459,14 @@ class KVCacheManager:
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.
-        available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
         required_blocks = num_blocks_to_allocate + num_swap_blocks + watermark_blocks
+        available_blocks = (
+            self.block_pool.free_after_unpin(
+                required_blocks + reserved_blocks,
+                (b for g in new_computed_block_list for b in g),
+            )
+            - reserved_blocks
+        )
         if required_blocks > available_blocks:
             # Cannot allocate new blocks
             return None
@@ -544,6 +552,7 @@ class KVCacheManager:
                 ]
                 for g, blocks in enumerate(fresh_per_group):
                     self.block_pool.cache_blocks_under_hashes(blocks, hashes, g)
+                    self.block_pool.pin_blocks(blocks)  # repaired copies are evicted last
 
         return self.create_kv_cache_blocks(new_blocks)
 

@@ -860,7 +860,12 @@ class Scheduler(SchedulerInterface):
                     )
                     if gap_result is not NO_SPAN_GAPS:
                         if gap_result is None:
-                            break
+                            if self.running:
+                                break
+                            # nothing runs, so only a waiting request behind this one can release blocks
+                            request_queue.pop_request()
+                            step_skipped_waiting.prepend_request(request)
+                            continue
                         token_budget = gap_result
                         continue
 
