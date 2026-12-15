@@ -39,7 +39,6 @@ SPANS_FULLQ = 1 << 29  # query row reads the whole prefix (gap recompute, probe)
 SPANS_LB_MASK = SPANS_FULLQ - 1
 _SPANS_FULLQ = tl.constexpr(SPANS_FULLQ)
 _SPANS_LB_MASK = tl.constexpr(SPANS_LB_MASK)
-SPANS_SCAN = tl.constexpr(1024)  # lb words read per run-end scan step
 
 
 @triton.jit
@@ -469,7 +468,7 @@ def kernel_unified_attention(
             mask=query_mask_0,
             other=0,
         )
-        q_off = q_word & _SPANS_LB_MASK  # Q stored at RoPE p - q_off
+        q_off = (q_word & _SPANS_LB_MASK).to(tl.int32)  # Q stored at RoPE p - q_off
         q_lb = tl.where((q_word & _SPANS_FULLQ) != 0, 0, q_off)
         # all-masked Q-block: tl.min returns INT32_MAX; clamp so we don't overshoot.
         span_offset = tl.min(tl.where(query_mask_0, q_lb, INT32_MAX))
@@ -490,15 +489,10 @@ def kernel_unified_attention(
     while run_lo < key_hi:
         run_hi = key_hi
         if FUSE_ROPE:
-            lb_base = attn_lower_bounds_ptr + req_kv_start
-            L_run = tl.load(lb_base + run_lo) & _SPANS_LB_MASK
-            scan = run_lo
-            while scan < run_hi:
-                offs_w = scan + tl.arange(0, SPANS_SCAN)
-                w = tl.load(lb_base + offs_w, mask=offs_w < run_hi, other=0)
-                brk = (offs_w < run_hi) & ((w & _SPANS_LB_MASK) != L_run)
-                run_hi = tl.minimum(run_hi, tl.min(tl.where(brk, offs_w, INT32_MAX)))
-                scan += SPANS_SCAN
+            w_run = tl.load(attn_lower_bounds_ptr + req_kv_start + run_lo)
+            L_run = (w_run & _SPANS_LB_MASK).to(tl.int32)
+            e_run = (w_run >> 32).to(tl.int32)  # host-painted run end, 0 = last key
+            run_hi = tl.where(e_run > run_lo, tl.minimum(e_run, key_hi), key_hi)
             Qs = _load_rotate_q(
                 q_rows, q_rmask, q_off - L_run, offs_d, cos_sin_cache_ptr,
                 stride_cs_cache_0, stride_cs_cache_1, HEAD_SIZE, ROTARY_DIM,
@@ -618,8 +612,9 @@ def kernel_unified_attention(
             if USE_SPAN:
                 seq_mask = seq_mask & (seq_offset[None, :] >= q_lb[:, None])
                 if FUSE_ROPE:
-                    run_keys = (seq_offset >= run_lo) & (seq_offset < run_hi)
-                    seq_mask = seq_mask & run_keys[None, :]
+                    if (j * TILE_SIZE < run_lo) | ((j + 1) * TILE_SIZE > run_hi):
+                        run_keys = (seq_offset >= run_lo) & (seq_offset < run_hi)
+                        seq_mask = seq_mask & run_keys[None, :]
 
             # S : (BLOCK_M, TILE_SIZE)
             S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
