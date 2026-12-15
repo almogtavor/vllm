@@ -505,18 +505,39 @@ def _span_lb_geom(req) -> tuple | None:
 
 
 def _paint_span_lb(geom, a: int, b: int, out: np.ndarray, off: int) -> bool:
-    """SPANS: paint lb of [a, b) into out at off; False (untouched) if all zero."""
+    """SPANS: paint lb words of [a, b) into out at off; False (untouched) if all zero.
+
+    A word is lb | end << 32, end being where the run of keys sharing its lb
+    stops (0 = at the last key), so the kernel reads a run's end in one load."""
     starts, ends, full, _ = geom
-    j, wrote = max(bisect.bisect_right(starts, a) - 1, 0), False
-    while j < len(starts) and starts[j] < b:
-        lo, hi = max(starts[j], a), min(ends[j], b)
-        if hi > lo and starts[j] | full:
+    j, p, wrote = bisect.bisect_right(starts, a) - 1, a, False
+    while p < b:
+        if j >= 0 and p < ends[j]:
+            end, word = ends[j], starts[j] | full
+        else:  # gap up to the next span
+            j += 1
+            end, word = (starts[j] if j < len(starts) else 1 << 62), 0
+        if end < 1 << 31:
+            word |= end << 32
+        if word:
             if not wrote:
                 out[off + a : off + b] = 0
                 wrote = True
-            out[off + lo : off + hi] = starts[j] | full
-        j += 1
+            out[off + p : off + min(end, b)] = word
+        p = end
     return wrote
+
+
+def _lb_words(lb: np.ndarray, kv_starts: np.ndarray) -> np.ndarray:
+    """SPANS: packed lb -> int64 words carrying each key's run end (see above)."""
+    out = lb.astype(np.int64)
+    L = lb & SPANS_LB_MASK
+    for lo, hi in zip(kv_starts[:-1].tolist(), kv_starts[1:].tolist()):
+        cuts = np.flatnonzero(L[lo + 1 : hi] != L[lo : hi - 1]) + 1
+        if len(cuts):
+            sizes = np.diff(np.concatenate(([0], cuts, [hi - lo])))
+            out[lo:hi] |= np.repeat(np.append(cuts, 0), sizes).astype(np.int64) << 32
+    return out
 
 
 class GPUModelRunner(
@@ -855,13 +876,13 @@ class GPUModelRunner(
             # SPANS: fixed-address strided lower bounds, so CUDA graphs stay valid
             self._spans_lb_stride = self.model_config.max_model_len
             _lb_n = self.max_num_reqs * self._spans_lb_stride
-            _LB_MAX = 1 << 28  # 1 GiB of int32
+            _LB_MAX = 1 << 28  # 2 GiB of int64
             if _lb_n > _LB_MAX:
                 # stride 0 = packed per-forward layout, eager only
                 logger.warning(
                     "SPANS: lower-bound buffer would be %.1f GiB "
                     "(max_num_seqs=%d x max_model_len=%d); keeping the eager path.",
-                    _lb_n * 4 / 2**30,
+                    _lb_n * 8 / 2**30,
                     self.max_num_reqs,
                     self._spans_lb_stride,
                 )
@@ -872,7 +893,7 @@ class GPUModelRunner(
                 self._spans_lb_len = []
             else:
                 self._attn_lower_bounds_gpu = torch.zeros(
-                    _lb_n, dtype=torch.int32, device=self.device
+                    _lb_n, dtype=torch.int64, device=self.device
                 )
                 self._req_kv_starts_gpu = (
                     torch.arange(
@@ -882,7 +903,7 @@ class GPUModelRunner(
                 )
                 # pinned, or non_blocking copies are synchronous
                 self._spans_lb_staging = torch.zeros(
-                    _lb_n, dtype=torch.int32, pin_memory=True
+                    _lb_n, dtype=torch.int64, pin_memory=True
                 )
                 # per-slot live length, to clear stale tails on slot reuse
                 self._spans_lb_len = [0] * self.max_num_reqs
@@ -2263,8 +2284,9 @@ class GPUModelRunner(
             staging = self._spans_lb_staging
             lb_gpu = self._attn_lower_bounds_gpu
             _scatter_reqs = num_reqs if stride else 0
+            lb_words = _lb_words(attn_lb, req_kv_starts)
             if not stride:
-                self._attn_lower_bounds_gpu = torch.from_numpy(attn_lb).to(
+                self._attn_lower_bounds_gpu = torch.from_numpy(lb_words).to(
                     self.device, non_blocking=True
                 )
                 self._req_kv_starts_gpu = torch.from_numpy(req_kv_starts).to(
@@ -2281,7 +2303,7 @@ class GPUModelRunner(
                 self._spans_lb_len[i] = n
                 if n <= 0:
                     continue
-                staging[base : base + n] = torch.from_numpy(attn_lb[lo : lo + n])
+                staging[base : base + n] = torch.from_numpy(lb_words[lo : lo + n])
                 lb_gpu[base : base + n].copy_(
                     staging[base : base + n], non_blocking=True
                 )
