@@ -286,6 +286,11 @@ if TYPE_CHECKING:
         "Based on this tool output, continue with the task."
     )
     VLLM_V1_SPANS_QCFUSE_QUERY_TOKEN_IDS: str = ""
+    VLLM_V1_SPANS_CHAT: str = ""
+    VLLM_V1_SPANS_CHAT_FIELDS: str = ""
+    VLLM_V1_SPANS_CHAT_MIN_TOKENS: int = 0
+    VLLM_V1_SPANS_PEERS: str = ""
+    VLLM_V1_SPANS_SHARE_KV: bool = True
 
     VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY: bool = False
     VLLM_WEIGHT_OFFLOADING_DISABLE_UVA: bool = False
@@ -1808,6 +1813,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SPANFUSE: ids of the sentence the mw splices after every span (qcfuse_query_starts)
     "VLLM_V1_SPANS_QCFUSE_QUERY_TOKEN_IDS": lambda: os.environ.get(
         "VLLM_V1_SPANS_QCFUSE_QUERY_TOKEN_IDS", ""
+    ),
+    # SPANS: the API server marks spans in chat requests itself: "" (off),
+    # "tool_outputs" (every tool document) or "recurring" (a tool document
+    # that already arrived after a different history)
+    "VLLM_V1_SPANS_CHAT": lambda: os.environ.get("VLLM_V1_SPANS_CHAT", ""),
+    # SPANS: JSON string fields of a tool output that hold one document each,
+    # comma separated; "" takes the whole tool output as one document
+    "VLLM_V1_SPANS_CHAT_FIELDS": lambda: os.environ.get(
+        "VLLM_V1_SPANS_CHAT_FIELDS", ""
+    ),
+    # SPANS: a document becomes a span only above this many tokens
+    "VLLM_V1_SPANS_CHAT_MIN_TOKENS": lambda: int(
+        os.environ.get("VLLM_V1_SPANS_CHAT_MIN_TOKENS", "0")
+    ),
+    # SPANS: base URLs of the API servers of the other ranks, comma separated
+    "VLLM_V1_SPANS_PEERS": lambda: os.environ.get("VLLM_V1_SPANS_PEERS", ""),
+    # SPANS: copy the KV blocks of every new span to the other ranks
+    "VLLM_V1_SPANS_SHARE_KV": lambda: (
+        os.environ.get("VLLM_V1_SPANS_SHARE_KV", "True") == "True"
     ),
     "VLLM_V1_SPANS_NEIGHBOR_AWARE_ENABLE": lambda: (
         os.environ.get("VLLM_V1_SPANS_NEIGHBOR_AWARE_ENABLE", "False") == "True"

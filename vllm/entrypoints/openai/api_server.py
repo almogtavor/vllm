@@ -218,6 +218,13 @@ def build_app(
 
         elastic_ep_attach_router(app)
 
+        if envs.VLLM_V1_SPANS_ENABLED and envs.VLLM_V1_SPANS_CHAT:
+            from vllm.entrypoints.openai.chat_completion.spans import (
+                attach_router as attach_spans_router,
+            )
+
+            attach_spans_router(app)
+
     if "generate" in supported_tasks or "render" in supported_tasks:
         from vllm.entrypoints.serve.render.api_router import (
             attach_router as attach_render_router,

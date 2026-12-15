@@ -821,6 +821,11 @@ class EngineCore:
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
+        if isinstance(method, str) and method.startswith("span_share_"):
+            # SPANS: cross-engine span block copy runs here, between scheduler steps
+            from vllm.v1.core.sched import span_share
+
+            return [getattr(span_share, method[len("span_share_") :])(self, *args)]
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
 
     def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, int]:

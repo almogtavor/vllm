@@ -13,6 +13,7 @@ import numpy as np
 import pybase64 as base64
 from fastapi import Request
 
+from vllm import envs
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.chat_utils import (
     ChatTemplateContentFormatOption,
@@ -33,6 +34,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionStreamResponse,
     ChatMessage,
 )
+from vllm.entrypoints.openai.chat_completion.spans import ChatSpans
 from vllm.entrypoints.openai.engine.protocol import (
     DeltaMessage,
     ErrorResponse,
@@ -163,6 +165,10 @@ class OpenAIServingChat(OpenAIServing):
 
         self.exclude_tools_when_tool_choice_none = exclude_tools_when_tool_choice_none
 
+        self.spans: ChatSpans | None = None
+        if envs.VLLM_V1_SPANS_ENABLED and envs.VLLM_V1_SPANS_CHAT:
+            self.spans = ChatSpans(engine_client, self.renderer)
+
         self.enable_prompt_tokens_details = enable_prompt_tokens_details
         self.enable_force_include_usage = enable_force_include_usage
         self.default_sampling_params = self.model_config.get_diff_sampling_param()
@@ -290,6 +296,12 @@ class OpenAIServingChat(OpenAIServing):
         generators: list[AsyncGenerator[RequestOutput, None]] = []
         mm_token_counts: dict[str, int] | None = None
         for i, engine_input in enumerate(engine_inputs):
+            marked = None
+            if self.spans is not None and not request.use_beam_search:
+                # SPANS: tool documents become block-aligned spans
+                marked = await self.spans.mark(
+                    conversation, engine_input, max_model_len
+                )
             prompt_token_ids = self._extract_prompt_components(engine_input).token_ids
             mm_token_counts = _get_mm_token_counts(engine_input)
 
@@ -320,6 +332,11 @@ class OpenAIServingChat(OpenAIServing):
                     max_tokens,
                     self.default_sampling_params,
                 )
+                if marked is not None:
+                    sampling_params.extra_args = {
+                        **(sampling_params.extra_args or {}),
+                        **marked[0],
+                    }
 
             self._log_inputs(
                 sub_request_id,
@@ -370,6 +387,8 @@ class OpenAIServingChat(OpenAIServing):
                     if parser is not None and parser.reasoning_parser is not None
                     else None,
                 )
+                if marked is not None and self.spans is not None:
+                    self.spans.share(prompt_token_ids, marked[1])
 
             generators.append(generator)
 
