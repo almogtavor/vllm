@@ -4431,6 +4431,42 @@ class GPUModelRunner(
 
             traceback.print_exc()
 
+    def _span_delta_step(self, scheduler_output: "SchedulerOutput") -> None:
+        """SPANDELTA: run a request's sd_snap / sd_patch once its prompt KV is written."""
+        from vllm.v1.worker import span_delta
+
+        tables = self.input_batch.block_table.block_tables
+        for rid in scheduler_output.num_scheduled_tokens:
+            st = self.requests.get(rid)
+            args = st and st.sampling_params and st.sampling_params.extra_args
+            # the first output token exists, so every prompt token was computed
+            if not args or not st.output_token_ids:
+                continue
+            snap, patch = args.pop("sd_snap", None), args.pop("sd_patch", None)
+            if snap is None and patch is None:
+                continue
+            kv = self.kv_caches
+            if len(tables) != 1 or kv[0].dim() != 5 or kv[0].shape[1] != 2:
+                logger.warning("SpanDelta needs one KV cache group, blocks first")
+                continue
+            if not hasattr(self, "_span_delta"):
+                self._span_delta = span_delta.SpanDeltaStore()
+            bs = self.cache_config.block_size
+            row = tables[0].get_numpy_array()[self.input_batch.req_id_to_index[rid]]
+            for spec, is_patch in ((snap, False), (patch, True)):
+                if spec is None:
+                    continue
+                name, a, c, rest = span_delta.parse(spec)
+                blocks = torch.as_tensor(
+                    row[a // bs : c // bs].copy(), dtype=torch.long, device=kv[0].device
+                )
+                if is_patch:
+                    self._span_delta.patch(
+                        kv, blocks, name, rest[0], rest[1] if len(rest) > 1 else None
+                    )
+                else:
+                    self._span_delta.snap(name, kv, blocks)
+
     def _spanshift_dump(self, pairs: list[tuple]) -> None:
         """SPANSHIFT: save each swapped block's blind and repaired K/V, per layer."""
         from vllm.distributed import get_tensor_model_parallel_rank
@@ -4839,6 +4875,9 @@ class GPUModelRunner(
                     # Return empty ModelRunnerOutput if no work to do.
                     return EMPTY_MODEL_RUNNER_OUTPUT
                 return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
+
+            if envs.VLLM_V1_SPANS_DELTA:
+                self._span_delta_step(scheduler_output)
 
             if self.cache_config.kv_sharing_fast_prefill:
                 assert not self.num_prompt_logprobs, (
