@@ -107,8 +107,9 @@ def _fetch(worker, key, hosts, rows, block_ids):
                 torch.tensor(block_ids, device=t.device),
                 p.to(t.device, t.dtype).movedim(0, ax),
             )
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        if layers and layers[0][0].is_cuda:
+            # this thread's current device is cuda:0, not the worker's GPU
+            torch.cuda.synchronize(layers[0][0].device)
         _imports[key] = "done"
         logger.info(
             "SPANS: span %s shard pulled, %d blocks, %d bytes, %.3f s",
