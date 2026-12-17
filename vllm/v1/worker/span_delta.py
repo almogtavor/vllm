@@ -30,14 +30,10 @@ def fit_alpha(
     return (num / (den + 1e-6)).clamp_(0.0, ALPHA_MAX)
 
 
-def blend(
-    base: list[torch.Tensor],
-    anchor: list[torch.Tensor],
-    mode: str,
-    target: list[torch.Tensor] | None = None,
-) -> tuple[list[torch.Tensor], list[tuple[float, float]]]:
-    """Corrected KV per layer, and per layer the (K, V) error left over as a
-    share of the base error (only with a target).
+def blend_layers(base, anchor, mode: str, target=None):
+    """Yield per layer the corrected KV and the (K, V) error left over as a
+    share of the base error (None without a target). Inputs are indexed by
+    layer, so a caller can keep only one layer on the device at a time.
 
     mode: a number is a fixed alpha (1 = the anchor's KV as is); "global" and
     "token" fit alpha on FIT_LAYER against the target, which then supplies that
@@ -56,19 +52,43 @@ def blend(
         )
     elif mode != "oracle":
         alpha = float(mode)
-    out, left = [], []
-    for i, (b0, a0) in enumerate(zip(base, anchor)):
-        b, d = b0.float(), a0.float() - b0.float()
+    for i in range(len(base)):
+        b0 = base[i]
+        b, d = b0.float(), anchor[i].float() - b0.float()
         t = None if target is None else target[i].float()
         if mode == "oracle":
             alpha = fit_alpha(t - b, d, False)
         hat = t if fitted and i <= FIT_LAYER else b + alpha * d
-        out.append(hat.to(b0.dtype))
+        r = None
         if t is not None:
             den = (t - b).pow(2).sum((0, 2, 3, 4)) + 1e-6
             r = ((hat - t).pow(2).sum((0, 2, 3, 4)) / den).sqrt()
-            left.append((r[0].item(), r[1].item()))
-    return out, left
+            r = (r[0].item(), r[1].item())
+        yield hat.to(b0.dtype), r
+
+
+def blend(
+    base: list[torch.Tensor],
+    anchor: list[torch.Tensor],
+    mode: str,
+    target: list[torch.Tensor] | None = None,
+) -> tuple[list[torch.Tensor], list[tuple[float, float]]]:
+    """All layers of blend_layers at once."""
+    out = list(blend_layers(base, anchor, mode, target))
+    return [h for h, _ in out], [r for _, r in out if r is not None]
+
+
+class _OnDevice:
+    """Layer list that moves one layer to the device when it is read."""
+
+    def __init__(self, layers: list[torch.Tensor], pick) -> None:
+        self.layers, self.pick = layers, pick
+
+    def __len__(self) -> int:
+        return len(self.layers)
+
+    def __getitem__(self, i: int) -> torch.Tensor:
+        return self.pick(self.layers[i])
 
 
 class SpanDeltaStore:
@@ -90,11 +110,17 @@ class SpanDeltaStore:
         target: str | None,
     ) -> None:
         dev = kv_caches[0].device
-        base = [kv[blocks] for kv in kv_caches]
-        tgt = None if target is None else [t.to(dev) for t in self.snaps[target]]
-        hat, left = blend(base, [a.to(dev) for a in self.snaps[anchor]], mode, tgt)
-        for kv, h in zip(kv_caches, hat):
+        def move(t):
+            return t.to(dev)
+
+        base = _OnDevice(kv_caches, lambda kv: kv[blocks])
+        tgt = None if target is None else _OnDevice(self.snaps[target], move)
+        anc = _OnDevice(self.snaps[anchor], move)
+        left = []
+        for kv, (h, r) in zip(kv_caches, blend_layers(base, anc, mode, tgt)):
             kv[blocks] = h
+            if r is not None:
+                left.append(r)
         tail = left[FIT_LAYER + 1 :]
         if tail:
             k = sum(x for x, _ in tail) / len(tail)
