@@ -232,6 +232,8 @@ def test_spanfuse_span_only_scoring_and_query_probe(monkeypatch):
         kv_cache_manager=SimpleNamespace(
             allocate_slots=MagicMock(return_value=blocks),
             get_blocks=MagicMock(return_value=blocks),
+            block_pool=MagicMock(),
+            coordinator=SimpleNamespace(get_blocks=lambda rid: ()),
         ),
     )
     queue = create_request_queue(SchedulingPolicy.FCFS)
@@ -658,3 +660,71 @@ def test_spanfuse_seed_encodes_in_context_under_plain_key(monkeypatch):
         )
         assert req2.spanfuse_state == "otf" and req2.spanfuse_seeded == set(), starts
         assert pool.cache_blocks_under_hashes.call_args[0][1] == hashes[4:8], starts
+
+
+def test_rewritten_miss_blocks_are_keyed_at_repair(monkeypatch):
+    """A scoring pass leaves MISS copies unkeyed; the repair keys them."""
+    monkeypatch.setattr(envs, "VLLM_V1_SPANS_ENABLED", True)
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from vllm.v1.core.sched.gap_policy import _cache_rewritten_misses
+
+    req = make_span_request(96, span_starts=[32])
+    req.block_hashes = [f"h{i}" for i in range(6)]
+    req.pd_block_hashes = [f"p{i}" for i in range(6)]
+    req.spanfuse_miss_gaps = [(16, 32), (64, 96)]
+    blk = lambda h=None, null=False: SimpleNamespace(block_hash=h, is_null=null)
+    full = [blk("x"), blk(), blk("x"), blk("x"), blk(), blk("kept")]
+    swa = [blk(null=True) for _ in range(6)]
+    pool = MagicMock()
+    sched = SimpleNamespace(
+        block_size=16,
+        kv_cache_manager=SimpleNamespace(
+            block_pool=pool,
+            coordinator=SimpleNamespace(get_blocks=lambda rid: (full, swa)),
+        ),
+    )
+    # block 3 is a repaired span block, not a miss copy
+    _cache_rewritten_misses(sched, req, [(16, 32), (48, 96)])
+    assert [c.args for c in pool.cache_blocks_under_hashes.call_args_list] == [
+        ([full[1], full[4]], ["h1", "p4"], 0),
+        ([], [], 1),
+    ]
+
+
+def test_starved_waiting_holders_release_the_youngest():
+    """Two stuck waiting block holders: the youngest gives its blocks back."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from vllm.v1.request import RequestStatus
+
+    old = SimpleNamespace(
+        request_id="old", status=RequestStatus.WAITING, arrival_time=1.0
+    )
+    new = SimpleNamespace(
+        request_id="new", status=RequestStatus.WAITING, arrival_time=2.0
+    )
+    idle = SimpleNamespace(
+        request_id="idle", status=RequestStatus.WAITING, arrival_time=3.0
+    )
+    held = {"old": ([1],), "new": ([2],), "idle": ([],)}
+    sched = SimpleNamespace(
+        processed_step_seq=4,
+        sched_step_seq=4,
+        deferred_frees=[],
+        waiting=[idle],
+        skipped_waiting=[old, new],
+        kv_cache_manager=SimpleNamespace(
+            coordinator=SimpleNamespace(get_blocks=lambda rid: held[rid])
+        ),
+        _drop_request_kv=MagicMock(),
+    )
+    Scheduler._release_starved_holder(sched)
+    sched._drop_request_kv.assert_called_once_with(new)
+    # a single holder waits for the other agents' blocks instead
+    sched._drop_request_kv.reset_mock()
+    held["new"] = ([],)
+    Scheduler._release_starved_holder(sched)
+    sched._drop_request_kv.assert_not_called()

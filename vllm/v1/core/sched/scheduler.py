@@ -646,6 +646,7 @@ class Scheduler(SchedulerInterface):
         # Next, schedule the WAITING requests.
         if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
             step_skipped_waiting = create_request_queue(self.policy)
+            span_starved = False
 
             while (self.waiting or self.skipped_waiting) and token_budget > 0:
                 if len(self.running) == self.max_num_running_reqs:
@@ -862,6 +863,7 @@ class Scheduler(SchedulerInterface):
                         if gap_result is None:
                             if self.running:
                                 break
+                            span_starved = True
                             # nothing runs, so only a waiting request behind this one can release blocks
                             request_queue.pop_request()
                             step_skipped_waiting.prepend_request(request)
@@ -966,6 +968,7 @@ class Scheduler(SchedulerInterface):
                     # manager
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
+                    span_starved = True
                     break
 
                 # KVTransfer: the connector uses this info to determine
@@ -1054,6 +1057,8 @@ class Scheduler(SchedulerInterface):
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_waiting:
                 self.skipped_waiting.prepend_requests(step_skipped_waiting)
+            if span_starved and not self.running and not num_scheduled_tokens:
+                self._release_starved_holder()
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
@@ -1185,10 +1190,20 @@ class Scheduler(SchedulerInterface):
         assert request.status == RequestStatus.RUNNING, (
             "Only running requests can be preempted"
         )
+        self._drop_request_kv(request)
+        request.status = RequestStatus.PREEMPTED
+        request.num_preemptions += 1
+        if self.log_stats:
+            request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
+
+        # Put the request back to the waiting queue.
+        self.waiting.prepend_request(request)
+
+    def _drop_request_kv(self, request: Request) -> None:
+        """Free a request's blocks; it recomputes from its next prefix lookup."""
         self._free_request_blocks(request)
         self.encoder_cache_manager.free(request)
         self._inflight_prefills.discard(request)
-        request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
         # SPANS: gap blocks were freed; the request re-selects on its next prefix lookup
         request.pending_span_gaps = []
@@ -1200,12 +1215,27 @@ class Scheduler(SchedulerInterface):
         request.spanfuse_seeded, request.spanfuse_otf_warmed = set(), False
         if request.spec_token_ids:
             request.spec_token_ids = []
-        request.num_preemptions += 1
-        if self.log_stats:
-            request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
 
-        # Put the request back to the waiting queue.
-        self.waiting.prepend_request(request)
+    def _release_starved_holder(self) -> None:
+        """SPANS: when no waiting block holder can advance, the youngest lets go."""
+        if self.processed_step_seq != self.sched_step_seq or self.deferred_frees:
+            return
+        holders = [
+            r
+            for q in (self.waiting, self.skipped_waiting)
+            for r in q
+            if r.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            and any(self.kv_cache_manager.coordinator.get_blocks(r.request_id))
+        ]
+        if len(holders) < 2:
+            return
+        victim = max(holders, key=lambda r: r.arrival_time)
+        logger.warning(
+            "SPANS: %d waiting requests hold blocks and none can advance, releasing %s",
+            len(holders),
+            victim.request_id,
+        )
+        self._drop_request_kv(victim)
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         # Advance the number of computed tokens for the request AFTER

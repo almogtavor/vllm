@@ -64,6 +64,38 @@ def miss_gaps(request: "Request", block_size: int) -> list[tuple[int, int]]:
     ]
 
 
+def _cache_rewritten_misses(
+    sched: "Scheduler", request: "Request", gap_work: list[tuple[int, int]]
+) -> None:
+    """A scoring pass leaves its MISS copies unkeyed; the repair rewrites them
+    under this prefix, so key them here or every later step recomputes them."""
+    bs = sched.block_size
+    miss = {b for s, e in request.spanfuse_miss_gaps for b in range(s // bs, e // bs)}
+    idx = [b for s, e in gap_work for b in range(s // bs, e // bs) if b in miss]
+    if not idx or not request.span_starts:
+        return
+    first = min(request.span_starts)
+    pool = sched.kv_cache_manager.block_pool
+    for g, req_blocks in enumerate(
+        sched.kv_cache_manager.coordinator.get_blocks(request.request_id)
+    ):
+        todo = [
+            b
+            for b in idx
+            if not req_blocks[b].is_null and req_blocks[b].block_hash is None
+        ]
+        pool.cache_blocks_under_hashes(
+            [req_blocks[b] for b in todo],
+            [
+                request.pd_block_hashes[b]
+                if b * bs >= first
+                else request.block_hashes[b]
+                for b in todo
+            ],
+            g,
+        )
+
+
 def append_virtual_gap_reqs(
     parent_nrd: NewRequestData,
     gaps: list[tuple[int, int]],
@@ -222,9 +254,11 @@ def schedule_span_gaps(
             num_external_computed_tokens,
         )
 
+    _cache_rewritten_misses(sched, request, gap_work)
     request.num_computed_tokens = num_computed_tokens
     request.pending_span_gaps = remaining_gaps
-    request.spanfuse_miss_gaps = []
+    if not remaining_gaps:
+        request.spanfuse_miss_gaps = []
     parent_nrd = NewRequestData.from_request(
         request, sched.kv_cache_manager.get_blocks(request_id).get_block_ids()
     )
