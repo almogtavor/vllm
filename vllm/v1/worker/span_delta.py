@@ -76,9 +76,9 @@ class DeltaModel:
         early = _heads(target[FIT_LAYER].float() - base[FIT_LAYER].float())
         for i in range(FIT_LAYER + 1, len(base)):
             b = base[i].float()
-            x = torch.cat([_heads(anchor[i].float() - b), early], -1).double()
-            y = _heads(target[i].float() - b).double()
-            xx, xy = (x.mT @ x).cpu(), (x.mT @ y).cpu()
+            x = torch.cat([_heads(anchor[i].float() - b), early], -1)
+            y = _heads(target[i].float() - b)
+            xx, xy = (x.mT @ x).cpu().double(), (x.mT @ y).cpu().double()
             self.xx[i] = self.xx.get(i, 0) + xx
             self.xy[i] = self.xy.get(i, 0) + xy
         self.w.clear()
@@ -86,10 +86,10 @@ class DeltaModel:
     def predict(self, i: int, d_anchor: torch.Tensor, d_early: torch.Tensor):
         dev = d_anchor.device
         if i not in self.w:
-            xx = self.xx[i].to(dev)
+            xx = self.xx[i]
             lam = RIDGE * xx.diagonal(dim1=-2, dim2=-1).mean(-1)[..., None, None]
-            eye = torch.eye(xx.shape[-1], device=dev, dtype=xx.dtype)
-            self.w[i] = torch.linalg.solve(xx + lam * eye, self.xy[i].to(dev)).float().cpu()
+            eye = torch.eye(xx.shape[-1], dtype=xx.dtype)
+            self.w[i] = torch.linalg.solve(xx + lam * eye, self.xy[i]).float()
         y = torch.cat([_heads(d_anchor), _heads(d_early)], -1) @ self.w[i].to(dev)
         nb, _, bs, h, d = d_anchor.shape
         return y.reshape(2, h, nb, bs, d).permute(2, 0, 3, 1, 4)
