@@ -63,6 +63,15 @@ def _heads(t: torch.Tensor) -> torch.Tensor:
     return t.permute(1, 3, 0, 2, 4).reshape(2, t.shape[3], -1, t.shape[4])
 
 
+def _feat(d_anchor: torch.Tensor, d_early: torch.Tensor) -> torch.Tensor:
+    """Per head features; a layer whose head layout differs from FIT_LAYER gets
+    the early delta of all heads, flattened."""
+    a, e = _heads(d_anchor), _heads(d_early)
+    if e.shape[1] != a.shape[1]:
+        e = e.transpose(1, 2).flatten(2)[:, None].expand(-1, a.shape[1], -1, -1)
+    return torch.cat([a, e], -1)
+
+
 class DeltaModel:
     """SpanDelta-Learned: per layer, per K and V and per head, a ridge map from
     [the anchor's delta, the reader's own FIT_LAYER delta] to the reader's delta."""
@@ -73,10 +82,10 @@ class DeltaModel:
         self.w: dict[int, torch.Tensor] = {}
 
     def add(self, base, anchor, target) -> None:
-        early = _heads(target[FIT_LAYER].float() - base[FIT_LAYER].float())
+        early = target[FIT_LAYER].float() - base[FIT_LAYER].float()
         for i in range(FIT_LAYER + 1, len(base)):
             b = base[i].float()
-            x = torch.cat([_heads(anchor[i].float() - b), early], -1)
+            x = _feat(anchor[i].float() - b, early)
             y = _heads(target[i].float() - b)
             xx, xy = (x.mT @ x).cpu().double(), (x.mT @ y).cpu().double()
             self.xx[i] = self.xx.get(i, 0) + xx
@@ -90,7 +99,7 @@ class DeltaModel:
             lam = RIDGE * xx.diagonal(dim1=-2, dim2=-1).mean(-1)[..., None, None]
             eye = torch.eye(xx.shape[-1], dtype=xx.dtype)
             self.w[i] = torch.linalg.solve(xx + lam * eye, self.xy[i]).float()
-        y = torch.cat([_heads(d_anchor), _heads(d_early)], -1) @ self.w[i].to(dev)
+        y = _feat(d_anchor, d_early) @ self.w[i].to(dev)
         nb, _, bs, h, d = d_anchor.shape
         return y.reshape(2, h, nb, bs, d).permute(2, 0, 3, 1, 4)
 

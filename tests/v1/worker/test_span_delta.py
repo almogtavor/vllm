@@ -91,6 +91,16 @@ def test_learned_recovers_a_linear_map():
     assert blend(base, [anchor], "1", target)[1][-1][0] > 0.5
 
 
+def test_learned_with_mixed_head_layouts():
+    torch.manual_seed(2)
+    shapes = [(3, 2, 16, 2, 8), (3, 2, 16, 4, 4), (3, 2, 16, 2, 8), (3, 2, 16, 4, 4)]
+    base, anchor, target = ([torch.randn(s) for s in shapes] for _ in range(3))
+    model = DeltaModel()
+    model.add(base, anchor, target)
+    hat = blend(base, [anchor], "learned", target, model=model)[0]
+    assert [h.shape for h in hat] == [torch.Size(s) for s in shapes]
+
+
 def test_store_patches_only_its_blocks():
     cache = [torch.randn(8, 2, 16, 2, 8) for _ in range(3)]
     before = [c.clone() for c in cache]
