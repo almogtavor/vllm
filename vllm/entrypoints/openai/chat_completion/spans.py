@@ -320,8 +320,6 @@ class ChatSpans:
             if out["state"] != "ready":
                 logger.warning("SPANS: span %s not shared: %s", key, out["state"])
                 self._shared.discard(key)
-                # more than one KV cache group: the block copy cannot run here
-                self._share_kv = out["state"] != "unsupported"
                 return
             body = {"key": key, "tokens": tokens, "hosts": out["hosts"]}
             await asyncio.gather(

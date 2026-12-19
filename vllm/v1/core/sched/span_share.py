@@ -7,8 +7,11 @@ them over HTTP; each TP worker of the importing engine pulls its own shard into
 blocks the scheduler reserved, and the scheduler then caches them under the
 span's plain block hashes and pins them. No token is recomputed.
 
-Ceiling: one KV cache group (no hybrid KV), an unauthenticated in-cluster port
-per TP worker, at most KEEP exported spans held in host memory per worker.
+Under hybrid KV a span holds one block per group for every block of tokens;
+the copy carries them all, ordered by token block and then by group.
+
+Ceiling: an unauthenticated in-cluster port per TP worker, at most KEEP exported
+spans held in host memory per worker.
 """
 
 import io
@@ -138,7 +141,8 @@ def worker_import_state(worker, key: str) -> str:
 
 # ---------------------------------------------------------------- scheduler side
 
-_pending: dict[str, tuple[list, list]] = {}  # key -> (reserved blocks, their hashes)
+# key -> (reserved blocks, their (hash, group id))
+_pending: dict[str, tuple[list, list]] = {}
 
 
 def span_hashes(core, tokens: list[int]) -> list:
@@ -157,41 +161,39 @@ def span_hashes(core, tokens: list[int]) -> list:
 
 def _pool(core):
     manager = core.scheduler.kv_cache_manager
-    if len(manager.coordinator.single_type_managers) != 1:
-        return None
-    return manager.block_pool
+    return manager.block_pool, len(manager.coordinator.single_type_managers)
 
 
 def export(core, key: str, tokens: list[int]) -> dict:
     """Origin: snapshot the span's warmed blocks on every TP worker."""
-    pool = _pool(core)
-    if pool is None:
-        return {"state": "unsupported"}
-    blocks = [pool.get_cached_block(h, [0]) for h in span_hashes(core, tokens)]
-    if not blocks or None in blocks:
+    pool, groups = _pool(core)
+    per_hash = [
+        pool.get_cached_block(h, list(range(groups)))
+        for h in span_hashes(core, tokens)
+    ]
+    if not per_hash or None in per_hash:
         return {"state": "cold"}
-    hosts = core.model_executor.collective_rpc(
-        worker_export, args=(key, [b[0].block_id for b in blocks])
-    )
-    return {"state": "ready", "hosts": hosts, "blocks": len(blocks)}
+    ids = [b.block_id for blocks in per_hash for b in blocks]
+    hosts = core.model_executor.collective_rpc(worker_export, args=(key, ids))
+    return {"state": "ready", "hosts": hosts, "blocks": len(ids)}
 
 
 def import_begin(core, key: str, tokens: list[int], hosts: list[str]) -> dict:
     """Importer: reserve blocks for the span's missing blocks and start the pull."""
     if key in _pending:
         return {"state": "started"}
-    pool = _pool(core)
-    if pool is None:
-        return {"state": "unsupported"}
-    hashes = span_hashes(core, tokens)
-    rows = [i for i, h in enumerate(hashes) if pool.get_cached_block(h, [0]) is None]
+    pool, groups = _pool(core)
+    slots = [(h, g) for h in span_hashes(core, tokens) for g in range(groups)]
+    rows = [
+        i for i, (h, g) in enumerate(slots) if pool.get_cached_block(h, [g]) is None
+    ]
     if not rows:
         return {"state": "have"}
     # never unpin a span to make room for another one
     if pool.get_num_free_blocks() < len(rows):
         return {"state": "full"}
     blocks = pool.get_new_blocks(len(rows))
-    _pending[key] = (blocks, [hashes[i] for i in rows])
+    _pending[key] = (blocks, [slots[i] for i in rows])
     core.model_executor.collective_rpc(
         worker_import, args=(key, hosts, rows, [b.block_id for b in blocks])
     )
@@ -205,12 +207,13 @@ def import_commit(core, key: str) -> dict:
     states = core.model_executor.collective_rpc(worker_import_state, args=(key,))
     if "pending" in states:
         return {"state": "pending"}
-    blocks, hashes = _pending.pop(key)
-    pool = _pool(core)
+    blocks, slots = _pending.pop(key)
+    pool, _ = _pool(core)
     bad = [s for s in states if s != "done"]
     pinned = 0
     if not bad:
-        pool.cache_blocks_under_hashes(blocks, hashes, 0)
+        for blk, (h, g) in zip(blocks, slots, strict=True):
+            pool.cache_blocks_under_hashes([blk], [h], g)
         pinned = pool.pin_blocks(blocks)
     pool.free_blocks(blocks)  # the pin holds its own reference
     if bad:
