@@ -291,6 +291,7 @@ if TYPE_CHECKING:
     VLLM_V1_SPANS_CHAT_MIN_TOKENS: int = 0
     VLLM_V1_SPANS_PEERS: str = ""
     VLLM_V1_SPANS_SHARE_KV: bool = True
+    VLLM_V1_SPANS_DELTA: bool = False
 
     VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY: bool = False
     VLLM_WEIGHT_OFFLOADING_DISABLE_UVA: bool = False
@@ -1832,6 +1833,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SPANS: copy the KV blocks of every new span to the other ranks
     "VLLM_V1_SPANS_SHARE_KV": lambda: (
         os.environ.get("VLLM_V1_SPANS_SHARE_KV", "True") == "True"
+    ),
+    # SPANDELTA: honor the per-request sd_snap / sd_patch args (span KV correction)
+    "VLLM_V1_SPANS_DELTA": lambda: (
+        os.environ.get("VLLM_V1_SPANS_DELTA", "False") == "True"
     ),
     "VLLM_V1_SPANS_NEIGHBOR_AWARE_ENABLE": lambda: (
         os.environ.get("VLLM_V1_SPANS_NEIGHBOR_AWARE_ENABLE", "False") == "True"
