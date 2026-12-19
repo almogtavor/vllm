@@ -4007,6 +4007,9 @@ def test_pin_blocks_survive_eviction(monkeypatch):
     assert pool.get_cached_block(req.block_hashes[0], [0]) == [blocks[0]]
     # a short admission unpins idle pins, oldest first, never one of `keep`
     assert pool.free_after_unpin(2, keep=blocks[:1]) == 2
+    # hard pins are never given up
+    monkeypatch.setenv("VLLM_V1_SPANS_PIN_HARD", "True")
+    assert pool.free_after_unpin(4) == 2 and len(pool.pinned_block_ids) == 2
     assert list(pool.pinned_block_ids) == [blocks[0].block_id, blocks[3].block_id]
 
 

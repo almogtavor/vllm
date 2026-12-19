@@ -234,6 +234,7 @@ class BlockPool:
         pinned = 0
         for blk in blocks:
             if len(self.pinned_block_ids) >= cap:
+                logger.warning("SPANS: pin cap of %d blocks reached", cap)
                 break
             if blk.is_null or blk.block_id in self.pinned_block_ids:
                 continue
@@ -255,7 +256,7 @@ class BlockPool:
         """SPANS: free block count, after unpinning idle span blocks (oldest pin
         first, none of `keep`) when fewer than `need` blocks are free."""
         short = need - self.get_num_free_blocks()
-        if short > 0 and self.pinned_block_ids:
+        if short > 0 and self.pinned_block_ids and not envs.VLLM_V1_SPANS_PIN_HARD:
             keep_ids = {b.block_id for b in keep}
             # ceiling: linear scan of the pins on every short admission; upgrade path is a separate idle list
             idle = [

@@ -279,6 +279,7 @@ if TYPE_CHECKING:
     VLLM_V1_SPANS_SPANFUSE_ANCHOR_BLOCKS: int = 1
     VLLM_V1_SPANS_SPANFUSE_SEED: bool = False
     VLLM_V1_SPANS_PIN_FRACTION: float = 0.0
+    VLLM_V1_SPANS_PIN_HARD: bool = False
     VLLM_V1_SPANS_CUDAGRAPH_MIXED: bool = False
     VLLM_V1_SPANS_SHIFT_DUMP: str = ""
     VLLM_V1_SPANS_LB_NOCLIP: bool = False
@@ -1800,6 +1801,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SPANS: share of the KV pool shared span blocks hold against eviction (0 = off)
     "VLLM_V1_SPANS_PIN_FRACTION": lambda: float(
         os.environ.get("VLLM_V1_SPANS_PIN_FRACTION", "0")
+    ),
+    # SPANS: pinned shared span blocks are never evicted; repaired copies are not pinned
+    "VLLM_V1_SPANS_PIN_HARD": lambda: (
+        os.environ.get("VLLM_V1_SPANS_PIN_HARD", "False") == "True"
     ),
     # SPANSHIFT: dump blind and repaired K/V of every gap-swapped block to this dir
     "VLLM_V1_SPANS_SHIFT_DUMP": lambda: os.environ.get("VLLM_V1_SPANS_SHIFT_DUMP", ""),

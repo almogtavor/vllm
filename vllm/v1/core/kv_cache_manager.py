@@ -552,7 +552,8 @@ class KVCacheManager:
                 ]
                 for g, blocks in enumerate(fresh_per_group):
                     self.block_pool.cache_blocks_under_hashes(blocks, hashes, g)
-                    self.block_pool.pin_blocks(blocks)  # repaired copies are evicted last
+                    if not envs.VLLM_V1_SPANS_PIN_HARD:
+                        self.block_pool.pin_blocks(blocks)  # evicted last
 
         return self.create_kv_cache_blocks(new_blocks)
 
