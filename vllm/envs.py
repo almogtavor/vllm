@@ -279,6 +279,7 @@ if TYPE_CHECKING:
     VLLM_V1_SPANS_SPANFUSE_ANCHOR_BLOCKS: int = 1
     VLLM_V1_SPANS_SPANFUSE_SEED: bool = False
     VLLM_V1_SPANS_PIN_FRACTION: float = 0.0
+    VLLM_V1_SPANS_CUDAGRAPH_MIXED: bool = False
     VLLM_V1_SPANS_SHIFT_DUMP: str = ""
     VLLM_V1_SPANS_LB_NOCLIP: bool = False
     VLLM_V1_SPANS_LB_SPILL_LOG: bool = False
@@ -1729,6 +1730,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     == "True",
     "VLLM_V1_SPANS_CUDAGRAPH": lambda: os.environ.get(
         "VLLM_V1_SPANS_CUDAGRAPH", "True"
+    ).lower()
+    in ("true", "1"),
+    # PIECEWISE graphs on prefill batches under spans (attention stays eager)
+    "VLLM_V1_SPANS_CUDAGRAPH_MIXED": lambda: os.environ.get(
+        "VLLM_V1_SPANS_CUDAGRAPH_MIXED", "False"
     ).lower()
     in ("true", "1"),
     # whether to print details pertaining to the block-attention

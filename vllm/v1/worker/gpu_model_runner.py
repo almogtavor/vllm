@@ -4560,6 +4560,21 @@ class GPUModelRunner(
             else force_uniform_decode
         )
 
+    def _spans_mixed_graph_ok(self, num_reqs: int) -> bool:
+        """SPANS: a prefill batch may replay PIECEWISE graphs (attention stays
+        eager there) unless a scoring pass or gap recompute is in it."""
+        if not envs.VLLM_V1_SPANS_CUDAGRAPH_MIXED or (
+            self.qcfuse_capturer is not None
+            and not envs.VLLM_V1_SPANS_SPANFUSE_ENABLE
+        ):
+            return False
+        ids = self.input_batch.req_ids
+        return not any(
+            self.requests[ids[i]].is_spanfuse_probe
+            or self.requests[ids[i]].is_gap_recompute
+            for i in range(num_reqs)
+        )
+
     def _determine_batch_execution_and_padding(
         self,
         num_tokens: int,
@@ -4591,7 +4606,10 @@ class GPUModelRunner(
             force_eager = (
                 not getattr(self, "_spans_lb_stride", 0)
                 or not envs.VLLM_V1_SPANS_CUDAGRAPH
-                or max_num_scheduled_tokens > 1
+                or (
+                    max_num_scheduled_tokens > 1
+                    and not self._spans_mixed_graph_ok(num_reqs)
+                )
             )
 
         uniform_decode = self._is_uniform_decode(
