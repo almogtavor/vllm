@@ -635,6 +635,13 @@ def _schedule_spanfuse_span_probes(
             return NO_SPAN_GAPS
     probes = probes[-free:]  # ponytail: newest spans win when rows run out
     work = nq * len(probes) + sum(e - s for s, e in miss)
+    if work > sched.max_num_scheduled_tokens:
+        # ponytail: misses larger than one step can never be scheduled here, so fall back to span-head repair; chunk if it fires
+        logger.warning(
+            "SpanFuse: probe of %d tokens too large for %s", work, request.request_id
+        )
+        request.qcfuse_importance = [0.0] * num_computed_tokens
+        return NO_SPAN_GAPS
     if work > token_budget:
         return None
     tail = request.num_tokens - num_computed_tokens
