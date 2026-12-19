@@ -4442,8 +4442,10 @@ class GPUModelRunner(
             # the first output token exists, so every prompt token was computed
             if not args or not st.output_token_ids:
                 continue
-            snap, patch = args.pop("sd_snap", None), args.pop("sd_patch", None)
-            if snap is None and patch is None:
+            snap, patch, fit = (
+                args.pop(k, None) for k in ("sd_snap", "sd_patch", "sd_fit")
+            )
+            if snap is None and patch is None and fit is None:
                 continue
             kv = self.kv_caches
             if len(tables) != 1 or kv[0].dim() != 5 or kv[0].shape[1] != 2:
@@ -4465,7 +4467,13 @@ class GPUModelRunner(
                         kv, blocks, name, rest[0], rest[1] if len(rest) > 1 else None
                     )
                 else:
-                    self._span_delta.snap(name, kv, blocks)
+                    pre = row[max(0, a // bs - span_delta.PRE_BLOCKS) : a // bs]
+                    self._span_delta.snap(
+                        name, kv, blocks, torch.as_tensor(pre.copy(), dtype=torch.long)
+                    )
+            if fit is not None:
+                # model:anchor:target:base, after this request's own snap
+                self._span_delta.fit(*str(fit).split(":"), kv[0].device)
 
     def _spanshift_dump(self, pairs: list[tuple]) -> None:
         """SPANSHIFT: save each swapped block's blind and repaired K/V, per layer."""
