@@ -424,7 +424,15 @@ def _schedule_spanfuse_otf_warm(
         len(spans),
         work,
         request.request_id,
-        " (seed fell back to blind)" if seed else "",
+        " (seed fell back to blind: no_pd=%d short_src=%d miss=%d far=%d)"
+        % (
+            request.pd_block_hashes is None,
+            len(sources) < num_computed_tokens // bs,
+            PrefixHitSource.MISS in sources,
+            end - num_computed_tokens > sched.max_num_scheduled_tokens,
+        )
+        if seed
+        else "",
     )
     request.num_computed_tokens = num_computed_tokens
     parent_nrd = NewRequestData.from_request(
