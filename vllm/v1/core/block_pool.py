@@ -183,6 +183,8 @@ class BlockPool:
         self.metrics_collector = metrics_collector
         # SPANS: ids of shared span blocks the pool holds a reference on
         self.pinned_block_ids: dict[int, None] = {}
+        # SPANS: set by the scheduler when a lone waiting request cannot fit beside hard pins
+        self.pin_relief = False
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -256,7 +258,10 @@ class BlockPool:
         """SPANS: free block count, after unpinning idle span blocks (oldest pin
         first, none of `keep`) when fewer than `need` blocks are free."""
         short = need - self.get_num_free_blocks()
-        if short > 0 and self.pinned_block_ids and not envs.VLLM_V1_SPANS_PIN_HARD:
+        relief, self.pin_relief = self.pin_relief, False
+        if short > 0 and self.pinned_block_ids and (
+            relief or not envs.VLLM_V1_SPANS_PIN_HARD
+        ):
             keep_ids = {b.block_id for b in keep}
             # ceiling: linear scan of the pins on every short admission; upgrade path is a separate idle list
             idle = [
@@ -266,6 +271,11 @@ class BlockPool:
             ][:short]
             for blk in idle:
                 del self.pinned_block_ids[blk.block_id]
+            if relief and idle:
+                logger.warning(
+                    "SPANS: %d hard-pinned blocks given up, the engine stood still",
+                    len(idle),
+                )
             self.free_blocks(idle)
         return self.get_num_free_blocks()
 

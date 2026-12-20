@@ -4011,6 +4011,10 @@ def test_pin_blocks_survive_eviction(monkeypatch):
     monkeypatch.setenv("VLLM_V1_SPANS_PIN_HARD", "True")
     assert pool.free_after_unpin(4) == 2 and len(pool.pinned_block_ids) == 2
     assert list(pool.pinned_block_ids) == [blocks[0].block_id, blocks[3].block_id]
+    # unless the scheduler reports a standstill, and then only once
+    pool.pin_relief = True
+    assert pool.free_after_unpin(3) == 3 and len(pool.pinned_block_ids) == 1
+    assert pool.free_after_unpin(4) == 3 and not pool.pin_relief
 
 
 @pytest.mark.spans

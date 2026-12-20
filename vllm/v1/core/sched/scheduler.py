@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
+from vllm import envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import VllmConfig
 from vllm.distributed.ec_transfer.ec_connector.base import (
@@ -1228,6 +1229,8 @@ class Scheduler(SchedulerInterface):
             and any(self.kv_cache_manager.coordinator.get_blocks(r.request_id))
         ]
         if len(holders) < 2:
+            # nothing runs and no other holder can let go, so hard pins give way
+            self.kv_cache_manager.block_pool.pin_relief = envs.VLLM_V1_SPANS_PIN_HARD
             return
         victim = max(holders, key=lambda r: r.arrival_time)
         logger.warning(
