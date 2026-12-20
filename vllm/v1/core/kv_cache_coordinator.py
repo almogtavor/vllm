@@ -488,6 +488,19 @@ class KVCacheCoordinator(ABC):
                             computed[g][b] = blk
                 if sources[b] != PrefixHitSource.PD:
                     nxt = b
+        # a seed needs a hole-free prefix: with a cold span ahead, the hit ends at the first hole
+        if (
+            request.spanfuse_seed
+            and PrefixHitSource.MISS in sources
+            and any(
+                (e or request.num_tokens) // bs > len(sources)
+                for _, e in request.pic_token_ranges
+            )
+        ):
+            cut = sources.index(PrefixHitSource.MISS)
+            del sources[cut:]
+            for c in computed:
+                del c[cut:]
         if swa:
             # SPANS: sliding-window blocks from here on stay held while the prompt runs
             src_nonpd = [b for b, s in enumerate(sources) if s != PrefixHitSource.PD]
