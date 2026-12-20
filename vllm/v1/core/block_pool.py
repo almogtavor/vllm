@@ -258,7 +258,9 @@ class BlockPool:
         """SPANS: free block count, after unpinning idle span blocks (oldest pin
         first, none of `keep`) when fewer than `need` blocks are free."""
         short = need - self.get_num_free_blocks()
-        relief, self.pin_relief = self.pin_relief, False
+        relief = short > 0 and self.pin_relief
+        if relief:
+            self.pin_relief = False
         if short > 0 and self.pinned_block_ids and (
             relief or not envs.VLLM_V1_SPANS_PIN_HARD
         ):

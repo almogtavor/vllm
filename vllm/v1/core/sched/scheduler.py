@@ -1060,6 +1060,8 @@ class Scheduler(SchedulerInterface):
                 self.skipped_waiting.prepend_requests(step_skipped_waiting)
             if span_starved and not self.running and not num_scheduled_tokens:
                 self._release_starved_holder()
+            else:
+                self.kv_cache_manager.block_pool.pin_relief = False
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
