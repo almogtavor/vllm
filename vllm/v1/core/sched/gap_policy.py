@@ -366,6 +366,12 @@ def _schedule_spanfuse_otf_warm(
                 for s, e in spans
                 if all(n[request.block_hashes[b]] == 1 for b in range(s // bs, e // bs))
             }
+            for s in request.spanfuse_seeded:
+                e = next(e for s2, e in spans if s2 == s)
+                for b in range(s // bs, e // bs):
+                    for req_blocks in group_blocks:
+                        if not req_blocks[b].is_null:
+                            req_blocks[b].seed_pd = request.pd_block_hashes[b]
         logger.info(
             "SpanFuse: %d cold spans (%d tokens) encoded in context in %s%s",
             len(spans),
@@ -431,7 +437,7 @@ def _schedule_spanfuse_otf_warm(
             PrefixHitSource.MISS in sources,
             end - num_computed_tokens > sched.max_num_scheduled_tokens,
             dict(Counter(getattr(request, "span_miss_why", {}).values())),
-            sorted(getattr(request, "span_miss_why", {}).items())[:3],
+            sorted(getattr(request, "span_miss_why", {}))[::16],
             len(sources),
         )
         if seed

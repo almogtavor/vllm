@@ -416,7 +416,12 @@ class KVCacheCoordinator(ABC):
             if blocks is None:
                 key = request.block_hashes[i]
                 blocks = self.block_pool.get_cached_block(key, full)
-                if in_span:
+                # a seed encoded under this exact prefix is this prefix's own KV
+                if in_span and not (
+                    blocks is not None
+                    and i < len(request.pd_block_hashes)
+                    and blocks[0].seed_pd == request.pd_block_hashes[i]
+                ):
                     source = PrefixHitSource.PIC
             if blocks is None:
                 # a miss no longer ends the walk: hits behind it are kept
@@ -472,7 +477,11 @@ class KVCacheCoordinator(ABC):
                     assert key is not None
                     blocks = self.block_pool.get_cached_block(key, swa)
                     if blocks is None:
-                        miss(b, "swa_pic" if src == PrefixHitSource.PIC else "swa_reach")
+                        miss(
+                            b,
+                            ("swa_pic" if src == PrefixHitSource.PIC else "swa_reach")
+                            + ("" if key is request.block_hashes[b] else "_pdkey"),
+                        )
                         changed = True
                     else:
                         for g, blk in zip(swa, blocks):

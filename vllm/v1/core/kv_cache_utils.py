@@ -149,6 +149,8 @@ class KVCacheBlock:
 
     # Whether the block is a null block that should never be cached.
     is_null: bool = False
+    # SPANS: pd hash of the prefix a seed block was encoded under (exact for it)
+    seed_pd: BlockHash | None = None
 
     @property
     def block_hash(self) -> BlockHashWithGroupId | None:
@@ -164,6 +166,7 @@ class KVCacheBlock:
     def reset_hash(self):
         """Reset the block hash when the block is evicted."""
         self._block_hash = None
+        self.seed_pd = None
 
     def __repr__(self) -> str:
         # Use block_id instead of KVCacheBlock object to avoid calling __repr__
