@@ -340,9 +340,11 @@ def _schedule_spanfuse_otf_warm(
         group_blocks = sched.kv_cache_manager.coordinator.get_blocks(request.request_id)
         first = min(request.span_starts)
         idx = range(num_computed_tokens // bs, end // bs)
+        span_blocks = {b for s, e in spans for b in range(s // bs, e // bs)}
+        # a seed shares only its span blocks; the text between them is exact for this prefix alone
         hashes = [
             request.pd_block_hashes[b]
-            if b * bs >= first and not seed
+            if b * bs >= first and (not seed or (prefix_exact and b not in span_blocks))
             else request.block_hashes[b]
             for b in idx
         ]
@@ -377,7 +379,7 @@ def _schedule_spanfuse_otf_warm(
             len(spans),
             work,
             request.request_id,
-            " (seed)" if seed else "",
+            " (seed) cut=%s" % (getattr(request, "span_seed_cut", None),) if seed else "",
         )
         request.num_computed_tokens = num_computed_tokens
         parent_nrd = NewRequestData.from_request(

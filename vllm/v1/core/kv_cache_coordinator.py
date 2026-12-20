@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import Sequence
 from typing import NamedTuple
 
@@ -498,6 +499,7 @@ class KVCacheCoordinator(ABC):
             )
         ):
             cut = sources.index(PrefixHitSource.MISS)
+            request.span_seed_cut = (cut, len(sources), dict(Counter(why.values())))
             del sources[cut:]
             for c in computed:
                 del c[cut:]
