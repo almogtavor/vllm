@@ -82,7 +82,9 @@ def _cache_rewritten_misses(
         todo = [
             b
             for b in idx
-            if not req_blocks[b].is_null and req_blocks[b].block_hash is None
+            if b < len(req_blocks)
+            and not req_blocks[b].is_null
+            and req_blocks[b].block_hash is None
         ]
         pool.cache_blocks_under_hashes(
             [req_blocks[b] for b in todo],

@@ -676,7 +676,8 @@ def test_rewritten_miss_blocks_are_keyed_at_repair(monkeypatch):
     req.spanfuse_miss_gaps = [(16, 32), (64, 96)]
     blk = lambda h=None, null=False: SimpleNamespace(block_hash=h, is_null=null)
     full = [blk("x"), blk(), blk("x"), blk("x"), blk(), blk("kept")]
-    swa = [blk(null=True) for _ in range(6)]
+    # a group can hold fewer blocks than the gap reaches
+    swa = [blk(null=True) for _ in range(4)]
     pool = MagicMock()
     sched = SimpleNamespace(
         block_size=16,
