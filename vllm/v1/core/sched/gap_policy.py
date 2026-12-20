@@ -424,12 +424,15 @@ def _schedule_spanfuse_otf_warm(
         len(spans),
         work,
         request.request_id,
-        " (seed fell back to blind: no_pd=%d short_src=%d miss=%d far=%d)"
+        " (seed fell back to blind: no_pd=%d short_src=%d miss=%d far=%d why=%s first=%s of %d)"
         % (
             request.pd_block_hashes is None,
             len(sources) < num_computed_tokens // bs,
             PrefixHitSource.MISS in sources,
             end - num_computed_tokens > sched.max_num_scheduled_tokens,
+            dict(Counter(getattr(request, "span_miss_why", {}).values())),
+            sorted(getattr(request, "span_miss_why", {}).items())[:3],
+            len(sources),
         )
         if seed
         else "",

@@ -406,6 +406,7 @@ class KVCacheCoordinator(ABC):
         computed: list[list[KVCacheBlock]] = [[] for _ in ms]
         sources: list[PrefixHitSource] = []
         keys: list[BlockHash | None] = []
+        why: dict[int, str] = {}
         for i in range(min(max_cache_hit_length // bs, len(request.block_hashes))):
             in_span = i * bs >= first
             key, blocks, source = None, None, PrefixHitSource.PD
@@ -420,6 +421,7 @@ class KVCacheCoordinator(ABC):
             if blocks is None:
                 # a miss no longer ends the walk: hits behind it are kept
                 key, blocks, source = None, [null] * len(full), PrefixHitSource.MISS
+                why[i] = "full_span" if in_span else "full_text"
             for g, blk in zip(full, blocks):
                 computed[g].append(blk)
             for g in swa:
@@ -427,7 +429,8 @@ class KVCacheCoordinator(ABC):
             sources.append(source)
             keys.append(key)
 
-        def miss(b: int) -> None:
+        def miss(b: int, reason: str) -> None:
+            why[b] = reason
             for c in computed:
                 c[b] = null
             sources[b], keys[b] = PrefixHitSource.MISS, None
@@ -450,7 +453,7 @@ class KVCacheCoordinator(ABC):
                     if s // bs < end and sources[end - 1] == PrefixHitSource.MISS:
                         for b in range(s // bs, end):
                             if sources[b] != PrefixHitSource.MISS:
-                                miss(b)
+                                miss(b, "seed_cold")
             while sources and sources[-1] == PrefixHitSource.MISS:
                 for c in computed:
                     c.pop()
@@ -469,7 +472,7 @@ class KVCacheCoordinator(ABC):
                     assert key is not None
                     blocks = self.block_pool.get_cached_block(key, swa)
                     if blocks is None:
-                        miss(b)
+                        miss(b, "swa_pic" if src == PrefixHitSource.PIC else "swa_reach")
                         changed = True
                     else:
                         for g, blk in zip(swa, blocks):
@@ -480,6 +483,7 @@ class KVCacheCoordinator(ABC):
             # SPANS: sliding-window blocks from here on stay held while the prompt runs
             src_nonpd = [b for b, s in enumerate(sources) if s != PrefixHitSource.PD]
             request.span_swa_floor = src_nonpd[0] * bs if src_nonpd else None
+        request.span_miss_why = {b: r for b, r in why.items() if b < len(sources)}
         return tuple(computed), len(sources) * bs, sources
 
 
