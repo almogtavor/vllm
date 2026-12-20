@@ -543,6 +543,8 @@ class Scheduler(SchedulerInterface):
 
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
+                pool = self.kv_cache_manager.block_pool
+                pin_relief_left = envs.VLLM_V1_SPANS_PIN_HARD
                 while True:
                     new_blocks = self.kv_cache_manager.allocate_slots(
                         request,
@@ -553,6 +555,12 @@ class Scheduler(SchedulerInterface):
                     if new_blocks is not None:
                         # The request can be scheduled.
                         break
+
+                    # SPANS: idle hard pins give way before a running request loses its KV
+                    if pin_relief_left and pool.pinned_block_ids:
+                        pin_relief_left = False
+                        pool.pin_relief = True
+                        continue
 
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request.
