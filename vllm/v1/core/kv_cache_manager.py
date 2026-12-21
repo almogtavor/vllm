@@ -178,6 +178,7 @@ class KVCacheManager:
         # SPANSHIFT: (req, span_starts, block idx, blind ids, fresh ids) per swap
         self.spanshift_pairs: list[tuple] = []
         self.spanshift_held: list[KVCacheBlock] = []
+        self.span_delta_ops: list[tuple] = []
         self.empty_kv_cache_blocks = KVCacheBlocks(
             tuple(() for _ in range(self.num_kv_cache_groups))
         )

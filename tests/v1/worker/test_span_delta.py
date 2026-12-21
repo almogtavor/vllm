@@ -4,7 +4,14 @@
 
 import torch
 
-from vllm.v1.worker.span_delta import FIT_LAYER, SpanDeltaStore, blend, parse
+from vllm.v1.worker.span_delta import (
+    FIT_LAYER,
+    SpanDeltaStore,
+    blend,
+    parse,
+    rep_weights,
+    serve,
+)
 
 
 def _kv(layers=4):
@@ -49,3 +56,20 @@ def test_store_patches_only_its_blocks():
 
 def test_parse():
     assert parse("anc:16:48:global:tgt") == ("anc", 16, 48, ["global", "tgt"])
+
+
+def test_knn_serve_blends_toward_the_nearest_prefix():
+    torch.manual_seed(0)
+    kv = [torch.randn(12, 2, 16, 2, 8) for _ in range(4)]
+    # blocks 0-1 / 2-3: two copies' prefixes; 4 / 5: their span copies; 6: dst
+    reps: dict = {}
+    serve(kv, [("rep", 1, [0, 1]), ("rep", 2, [2, 3])], reps)
+    kv[2][7:9] = kv[2][0:2]  # the reader's prefix equals the first copy's
+    serve(kv, [("blend", [6], [[4], [5]], [1, 2], [7, 8])], reps)
+    w = rep_weights(reps[1], [reps[1], reps[2]])
+    assert w[0] > 0.8 and abs(sum(w) - 1) < 1e-6
+    for layer in kv:
+        assert torch.allclose(layer[6], w[0] * layer[4] + w[1] * layer[5], atol=1e-5)
+    # an unknown prefix representation falls back to the plain mean
+    serve(kv, [("blend", [6], [[4], [5]], [1, -1], [7, 8])], reps)
+    assert torch.allclose(kv[0][6], (kv[0][4] + kv[0][5]) / 2, atol=1e-5)

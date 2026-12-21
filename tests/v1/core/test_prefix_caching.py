@@ -4095,3 +4095,81 @@ def test_remove_skipped_blocks_passes_interleaved_nulls():
     swa.remove_skipped_blocks("x", 5 * bs)
     assert swa.req_to_blocks["x"][:4] == [null] * 4
     assert manager.block_pool.get_num_free_blocks() == free + 2
+
+
+@pytest.mark.spans
+def test_delta_knn_roles(monkeypatch):
+    """SPANDELTA-KNN: the first reader seeds the shared copy, the next ones add
+    in-context copies, and a reader after that is told to blend them."""
+    import vllm.envs as envs
+
+    monkeypatch.setattr(envs, "VLLM_V1_SPANS_ENABLED", True)
+    monkeypatch.setattr(envs, "VLLM_V1_SPANS_DELTA_ANCHORS", 3)
+    bs = 16
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(bs, 64), max_model_len=8192, hash_block_size=bs
+    )
+    co, pool = manager.coordinator, manager.block_pool
+
+    def req(i):
+        sp = SamplingParams(
+            max_tokens=17,
+            extra_args={"span_starts": [2 * bs], "cross_span_starts": [5 * bs]},
+        )
+        sp.update_from_generation_config({}, eos_token_id=100)
+        r = Request(
+            request_id=str(i),
+            prompt_token_ids=[9] * bs + [i] * bs + list(range(1000, 1000 + 3 * bs)) + [7],
+            sampling_params=sp,
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(bs, sha256),
+        )
+        r.spanfuse_seed = True
+        return r
+
+    def encode(r, keys):
+        blocks, n = manager.get_computed_blocks(r)
+        manager.allocate_slots(r, 5 * bs - n, n, blocks, delay_cache_blocks=True)
+        mine = co.get_blocks(r.request_id)[0]
+        pool.cache_blocks_under_hashes(mine[n // bs : 2], r.block_hashes[n // bs : 2], 0)
+        pool.cache_blocks_under_hashes(mine[2:5], keys[2:5], 0)
+        co.delta_register(r, mine[2:5], 5)
+        return mine[2:5]
+
+    co.delta_step = 1
+    first = req(1)
+    manager.get_computed_blocks(first)
+    assert first.delta_role is None
+    shared = encode(first, first.block_hashes)
+
+    co.delta_step = 2
+    second = req(2)
+    manager.get_computed_blocks(second)
+    assert second.delta_role == ("anchor", 2 * bs, 5 * bs)
+    own = encode(second, second.pd_block_hashes)
+
+    third = req(3)
+    manager.get_computed_blocks(third)
+    assert third.delta_role == ("anchor", 2 * bs, 5 * bs)
+    more = encode(third, third.pd_block_hashes)
+
+    # a copy written in this step is not read yet
+    fourth = req(4)
+    manager.get_computed_blocks(fourth)
+    assert fourth.delta_role is None
+
+    co.delta_step = 3
+    _, n = manager.get_computed_blocks(fourth)
+    role = fourth.delta_role
+    # the shared first block stays a hit, the reader's own new text is cut off with the span
+    assert role[:3] == ("blend", 2 * bs, 5 * bs) and n == bs
+    assert [[b.block_id for b in a] for a in role[3]] == [
+        [b.block_id for b in c] for c in (shared, own, more)
+    ]
+    assert role[4] == [1, 2, 3]
+
+    # the copy's own reader hits it under its private keys and needs no round
+    manager.free(second)
+    again = req(2)
+    _, n = manager.get_computed_blocks(again)
+    assert again.delta_role is None and n == 5 * bs

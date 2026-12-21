@@ -15,7 +15,56 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 FIT_LAYER = 1  # first layer whose KV depends on the context
+KNN_TAU = 0.5  # softmax temperature, relative to the mean distance
+MAX_REPS = 8192
 ALPHA_MAX = 2.0
+
+
+def rep_weights(target: torch.Tensor, reps: list[torch.Tensor]) -> list[float]:
+    """Softmax weights by cosine closeness of the reader's prefix to each copy's."""
+    dist = torch.stack([1 - torch.cosine_similarity(target, r, dim=0) for r in reps])
+    return torch.softmax(-dist / (KNN_TAU * dist.mean() + 1e-12), 0).tolist()
+
+
+def serve(kv_caches, ops: list[tuple], reps: dict) -> None:
+    """SPANDELTA-KNN serving. ("rep", id, prefix blocks) stores a copy's prefix
+    representation; ("blend", dst, copies, rep ids, prefix blocks) writes the
+    weighted mean of a span's in-context copies into dst. Copies sit at
+    span-relative positions, so they are averaged without rotation."""
+    if not ops:
+        return
+    mid = kv_caches[len(kv_caches) // 2]
+    blocks_first = mid.dim() == 5 and mid.shape[1] == 2
+
+    def rep(ids):
+        # mean V of the prefix blocks, middle layer
+        if not ids or not blocks_first:
+            return None
+        return mid[ids][:, 1].float().mean((0, 1)).flatten()
+
+    for op in ops:
+        if op[0] == "rep":
+            reps[op[1]] = rep(op[2])
+            if len(reps) > MAX_REPS:
+                del reps[next(iter(reps))]
+            continue
+        _, dst, copies, ids, pre = op
+        target, known = rep(pre), [reps.get(i) for i in ids]
+        knn = target is not None and all(r is not None for r in known)
+        w = rep_weights(target, known) if knn else [1 / len(copies)] * len(copies)
+        seen = set()
+        for layer in kv_caches:
+            if id(layer) in seen:
+                continue
+            seen.add(id(layer))
+            acc = sum(wj * layer[c].float() for wj, c in zip(w, copies))
+            layer[dst] = acc.to(layer.dtype)
+        logger.info(
+            "SpanDelta: %d blocks blended, weights %s%s",
+            len(dst),
+            [round(x, 3) for x in w],
+            "" if knn else " (uniform: a prefix representation is missing)",
+        )
 
 
 def fit_alpha(

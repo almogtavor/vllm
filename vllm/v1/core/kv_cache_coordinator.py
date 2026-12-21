@@ -31,6 +31,10 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import Request
 
 
+DELTA_BLEND = b"\x01"  # key suffix of a reader's blended span copy
+DELTA_MAX_ROUNDS = 32  # blended or anchored spans per request, the rest stay seeded
+
+
 def _validate_prefix_cache_retention_interval(
     retention_interval: int | None,
     scheduler_block_size: int,
@@ -98,6 +102,9 @@ class KVCacheCoordinator(ABC):
             enable_kv_cache_events=enable_kv_cache_events,
             metrics_collector=metrics_collector,
         )
+        # SPANDELTA-KNN: plain hash of a span's last block -> its in-context copies
+        self.delta_anchors: dict[BlockHash, list[tuple]] = {}
+        self.delta_step = self.delta_reps = 0
 
         # KV cache group indices that get the EAGLE last-block drop.
         self.eagle_group_ids: set[int] = {
@@ -406,17 +413,30 @@ class KVCacheCoordinator(ABC):
         computed: list[list[KVCacheBlock]] = [[] for _ in ms]
         sources: list[PrefixHitSource] = []
         keys: list[BlockHash | None] = []
+        knn = (
+            envs.VLLM_V1_SPANS_DELTA_ANCHORS >= 2
+            and request.spanfuse_seed
+            and len(ms) == 1
+        )
+        plain: set[int] = set()
         for i in range(min(max_cache_hit_length // bs, len(request.block_hashes))):
             in_span = i * bs >= first
             key, blocks, source = None, None, PrefixHitSource.PD
             if in_span and i < len(request.pd_block_hashes):
                 key = request.pd_block_hashes[i]
                 blocks = self.block_pool.get_cached_block(key, full)
+                if blocks is None and knn:
+                    # this reader's blended copy: repaired like any shared copy
+                    key = BlockHash(key + DELTA_BLEND)
+                    blocks = self.block_pool.get_cached_block(key, full)
+                    source = PrefixHitSource.PIC
             if blocks is None:
                 key = request.block_hashes[i]
                 blocks = self.block_pool.get_cached_block(key, full)
+                source = PrefixHitSource.PD
                 if in_span:
                     source = PrefixHitSource.PIC
+                    plain.add(i)
             if blocks is None:
                 # a miss no longer ends the walk: hits behind it are kept
                 key, blocks, source = None, [null] * len(full), PrefixHitSource.MISS
@@ -480,7 +500,88 @@ class KVCacheCoordinator(ABC):
             # SPANS: sliding-window blocks from here on stay held while the prompt runs
             src_nonpd = [b for b, s in enumerate(sources) if s != PrefixHitSource.PD]
             request.span_swa_floor = src_nonpd[0] * bs if src_nonpd else None
+        request.delta_role = None
+        if knn:
+            self._delta_classify(request, computed[0], sources, plain, bs)
         return tuple(computed), len(sources) * bs, sources
+
+    def _delta_classify(
+        self,
+        request: Request,
+        computed: list[KVCacheBlock],
+        sources: list[PrefixHitSource],
+        plain: set[int],
+        bs: int,
+    ) -> None:
+        """SPANDELTA-KNN: plan the first span that hit a shared plain copy and
+        cut the lookup there. Until DELTA_ANCHORS - 1 other readers hold an
+        in-context copy this reader encodes one too ("anchor"); later readers
+        get the weighted mean of all copies ("blend")."""
+        if request.spanfuse_otf_warmed or request.delta_rounds >= DELTA_MAX_ROUNDS:
+            return
+        for s, e in sorted(request.pic_token_ranges, key=lambda r: r[0]):
+            lo, hi = s // bs, (e or request.num_tokens) // bs
+            if s % bs or hi <= lo:
+                continue
+            if hi > min(len(sources), len(request.pd_block_hashes)):
+                return
+            if not all(
+                b in plain and sources[b] == PrefixHitSource.PIC for b in range(lo, hi)
+            ):
+                continue
+            # new text right before the span is computed first; other holes are not planned
+            cut = lo
+            while cut and sources[cut - 1] == PrefixHitSource.MISS:
+                cut -= 1
+            if PrefixHitSource.MISS in sources[:cut]:
+                return
+            blks = computed[lo:hi]
+            ents = self.delta_anchors.get(request.block_hashes[hi - 1], [])
+            ents[:] = [
+                x for x in ents if all(b.block_hash == h for b, h in zip(x[0], x[1]))
+            ]
+            a0 = next(
+                (x for x in ents if all(a is b for a, b in zip(x[0], blks))), None
+            )
+            # the plain copy is this reader's own, or is written only this step
+            if a0 and (
+                a0[2] == request.pd_block_hashes[hi - 1] or a0[4] == self.delta_step
+            ):
+                continue
+            others = [x for x in ents if x is not a0]
+            ready = [x for x in others if x[4] != self.delta_step]
+            if len(others) < envs.VLLM_V1_SPANS_DELTA_ANCHORS - 1:
+                request.delta_role = ("anchor", s, hi * bs)
+            elif ready:
+                request.delta_role = (
+                    "blend",
+                    s,
+                    hi * bs,
+                    [blks] + [x[0] for x in ready],
+                    [a0[3] if a0 else -1] + [x[3] for x in ready],
+                )
+            else:
+                continue
+            del computed[cut:], sources[cut:]
+            return
+
+    def delta_register(self, request: Request, blks: list[KVCacheBlock], hi: int) -> int:
+        """SPANDELTA-KNN: record an in-context copy of the span ending at block
+        hi; returns the id its prefix representation is stored under."""
+        # crude bound on dead keys; ceiling 4096 spans, upgrade to an LRU if hit
+        if len(self.delta_anchors) > 4096:
+            self.delta_anchors.clear()
+        self.delta_reps += 1
+        self.delta_anchors.setdefault(request.block_hashes[hi - 1], []).append(
+            (
+                blks,
+                [b.block_hash for b in blks],
+                request.pd_block_hashes[hi - 1],
+                self.delta_reps,
+                self.delta_step,
+            )
+        )
+        return self.delta_reps
 
 
 class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):

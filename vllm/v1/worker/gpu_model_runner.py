@@ -1352,6 +1352,14 @@ class GPUModelRunner(
         # stale NaN/data from corrupting attention or SSM computation.
         if scheduler_output.new_block_ids_to_zero:
             self._zero_block_ids(scheduler_output.new_block_ids_to_zero)
+        if scheduler_output.span_delta_ops:
+            from vllm.v1.worker import span_delta
+
+            if not hasattr(self, "_delta_reps"):
+                self._delta_reps: dict[int, torch.Tensor | None] = {}
+            span_delta.serve(
+                self.kv_caches, scheduler_output.span_delta_ops, self._delta_reps
+            )
 
         # Free the cached encoder outputs.
         for mm_hash in scheduler_output.free_encoder_mm_hashes:
