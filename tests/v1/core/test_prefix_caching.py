@@ -4098,17 +4098,22 @@ def test_remove_skipped_blocks_passes_interleaved_nulls():
 
 
 @pytest.mark.spans
-def test_delta_knn_roles(monkeypatch):
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_delta_knn_roles(monkeypatch, hybrid):
     """SPANDELTA-KNN: the first reader seeds the shared copy, the next ones add
-    in-context copies, and a reader after that is told to blend them."""
+    in-context copies, and a reader after that is told to blend them. With
+    several KV cache groups a copy holds the span's blocks of every group."""
     import vllm.envs as envs
 
     monkeypatch.setattr(envs, "VLLM_V1_SPANS_ENABLED", True)
     monkeypatch.setattr(envs, "VLLM_V1_SPANS_DELTA_ANCHORS", 3)
     bs = 16
-    manager = make_kv_cache_manager(
-        make_kv_cache_config(bs, 64), max_model_len=8192, hash_block_size=bs
+    cfg = (
+        make_kv_cache_config_hybrid_model(bs, 64, sliding_window_blocks=1)
+        if hybrid
+        else make_kv_cache_config(bs, 64)
     )
+    manager = make_kv_cache_manager(cfg, max_model_len=8192, hash_block_size=bs)
     co, pool = manager.coordinator, manager.block_pool
 
     def req(i):
@@ -4130,11 +4135,16 @@ def test_delta_knn_roles(monkeypatch):
     def encode(r, keys):
         blocks, n = manager.get_computed_blocks(r)
         manager.allocate_slots(r, 5 * bs - n, n, blocks, delay_cache_blocks=True)
-        mine = co.get_blocks(r.request_id)[0]
-        pool.cache_blocks_under_hashes(mine[n // bs : 2], r.block_hashes[n // bs : 2], 0)
-        pool.cache_blocks_under_hashes(mine[2:5], keys[2:5], 0)
-        co.delta_register(r, mine[2:5], 5)
-        return mine[2:5]
+        groups = co.get_blocks(r.request_id)
+        for g, mine in enumerate(groups):
+            pool.cache_blocks_under_hashes(
+                mine[n // bs : 2], r.block_hashes[n // bs : 2], g
+            )
+            pool.cache_blocks_under_hashes(mine[2:5], keys[2:5], g)
+        copy = [b for mine in groups for b in mine[2:5]]
+        assert not any(b.is_null for b in copy)
+        co.delta_register(r, copy, 5)
+        return copy
 
     co.delta_step = 1
     first = req(1)

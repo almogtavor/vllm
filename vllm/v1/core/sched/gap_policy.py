@@ -20,6 +20,7 @@ from vllm.v1.attention.qcfuse import QCFUSE_MAX_QUERY_TOKENS, spanfuse_query_ids
 from vllm.v1.core.kv_cache_coordinator import DELTA_BLEND
 from vllm.v1.core.kv_cache_utils import PrefixHitSource
 from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.scheduler import Scheduler
@@ -30,6 +31,18 @@ logger = init_logger(__name__)
 # Sentinel: request has no span gaps, so the caller schedules it normally.
 NO_SPAN_GAPS = object()
 DELTA_PRE_BLOCKS = 16  # prefix blocks before a span that describe its reader
+
+
+def _delta_pre(kvm, groups, b0: int) -> list[int]:
+    """Ids of the prefix blocks before block b0, from a full-attention group
+    (a sliding-window group drops them)."""
+    ms = kvm.coordinator.single_type_managers
+    g = next((i for i, m in enumerate(ms) if isinstance(m, FullAttentionManager)), 0)
+    return [
+        b.block_id
+        for b in groups[g][max(0, b0 - DELTA_PRE_BLOCKS) : b0]
+        if not b.is_null
+    ]
 
 
 def split_gaps_for_budget(
@@ -331,20 +344,21 @@ def _schedule_spanfuse_otf_warm(
             return None
         # the worker reads the copies this step, so they stay held until the next
         kvm.spanshift_held.extend(held)
-        req_blocks = kvm.coordinator.get_blocks(request.request_id)[0]
+        groups = kvm.coordinator.get_blocks(request.request_id)
         lo, hi, pre = role[1] // bs, end // bs, num_computed_tokens // bs
-        kvm.block_pool.cache_blocks_under_hashes(
-            req_blocks[lo:hi],
-            [request.pd_block_hashes[b] + DELTA_BLEND for b in range(lo, hi)],
-            0,
-        )
+        for g, req_blocks in enumerate(groups):
+            kvm.block_pool.cache_blocks_under_hashes(
+                req_blocks[lo:hi],
+                [request.pd_block_hashes[b] + DELTA_BLEND for b in range(lo, hi)],
+                g,
+            )
         kvm.span_delta_ops.append(
             (
                 "blend",
-                [b.block_id for b in req_blocks[lo:hi]],
+                [b.block_id for req_blocks in groups for b in req_blocks[lo:hi]],
                 [[b.block_id for b in a] for a in role[3]],
                 role[4],
-                [b.block_id for b in req_blocks[max(0, pre - DELTA_PRE_BLOCKS) : pre]],
+                _delta_pre(kvm, groups, pre),
             )
         )
         logger.info(
@@ -416,13 +430,14 @@ def _schedule_spanfuse_otf_warm(
                 for s, e in spans
                 for b in range(s // bs, e // bs)
             )
-        if seed and envs.VLLM_V1_SPANS_DELTA_ANCHORS >= 2 and len(group_blocks) == 1:
+        if seed and envs.VLLM_V1_SPANS_DELTA_ANCHORS >= 2:
             # the reader is described by the cached text before this encode
-            b0 = num_computed_tokens // bs
-            pre = [b.block_id for b in group_blocks[0][max(0, b0 - DELTA_PRE_BLOCKS) : b0]]
+            pre = _delta_pre(kvm, group_blocks, num_computed_tokens // bs)
             for s, e in spans:
                 rep = kvm.coordinator.delta_register(
-                    request, group_blocks[0][s // bs : e // bs], e // bs
+                    request,
+                    [b for g in group_blocks for b in g[s // bs : e // bs]],
+                    e // bs,
                 )
                 kvm.span_delta_ops.append(("rep", rep, pre))
             request.spanfuse_otf_warmed = not role

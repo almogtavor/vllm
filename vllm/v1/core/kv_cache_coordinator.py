@@ -413,11 +413,7 @@ class KVCacheCoordinator(ABC):
         computed: list[list[KVCacheBlock]] = [[] for _ in ms]
         sources: list[PrefixHitSource] = []
         keys: list[BlockHash | None] = []
-        knn = (
-            envs.VLLM_V1_SPANS_DELTA_ANCHORS >= 2
-            and request.spanfuse_seed
-            and len(ms) == 1
-        )
+        knn = envs.VLLM_V1_SPANS_DELTA_ANCHORS >= 2 and request.spanfuse_seed
         plain: set[int] = set()
         for i in range(min(max_cache_hit_length // bs, len(request.block_hashes))):
             in_span = i * bs >= first
@@ -496,19 +492,19 @@ class KVCacheCoordinator(ABC):
                             computed[g][b] = blk
                 if sources[b] != PrefixHitSource.PD:
                     nxt = b
+        request.delta_role = None
+        if knn:
+            self._delta_classify(request, computed, sources, plain, bs)
         if swa:
             # SPANS: sliding-window blocks from here on stay held while the prompt runs
             src_nonpd = [b for b, s in enumerate(sources) if s != PrefixHitSource.PD]
             request.span_swa_floor = src_nonpd[0] * bs if src_nonpd else None
-        request.delta_role = None
-        if knn:
-            self._delta_classify(request, computed[0], sources, plain, bs)
         return tuple(computed), len(sources) * bs, sources
 
     def _delta_classify(
         self,
         request: Request,
-        computed: list[KVCacheBlock],
+        computed: list[list[KVCacheBlock]],
         sources: list[PrefixHitSource],
         plain: set[int],
         bs: int,
@@ -535,7 +531,10 @@ class KVCacheCoordinator(ABC):
                 cut -= 1
             if PrefixHitSource.MISS in sources[:cut]:
                 return
-            blks = computed[lo:hi]
+            # a copy is the span's blocks in every KV cache group, group by group
+            blks = [b for c in computed for b in c[lo:hi]]
+            if any(b.is_null for b in blks):
+                continue
             ents = self.delta_anchors.get(request.block_hashes[hi - 1], [])
             ents[:] = [
                 x for x in ents if all(b.block_hash == h for b, h in zip(x[0], x[1]))
@@ -562,7 +561,9 @@ class KVCacheCoordinator(ABC):
                 )
             else:
                 continue
-            del computed[cut:], sources[cut:]
+            for c in computed:
+                del c[cut:]
+            del sources[cut:]
             return
 
     def delta_register(self, request: Request, blks: list[KVCacheBlock], hi: int) -> int:
