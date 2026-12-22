@@ -1372,6 +1372,7 @@ class GPUModelRunner(
                 scheduler_output.span_delta_ops,
                 self._delta_reps,
                 self._delta_rep_layers(),
+                get_tp_group().all_reduce,
             )
 
         # Free the cached encoder outputs.

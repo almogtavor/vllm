@@ -20,13 +20,22 @@ MAX_REPS = 8192
 ALPHA_MAX = 2.0
 
 
-def rep_weights(target: torch.Tensor, reps: list[torch.Tensor]) -> list[float]:
-    """Softmax weights by cosine closeness of the reader's prefix to each copy's."""
-    dist = torch.stack([1 - torch.cosine_similarity(target, r, dim=0) for r in reps])
+def rep_weights(
+    target: torch.Tensor, reps: list[torch.Tensor], reduce=None
+) -> list[float]:
+    """Softmax weights by cosine closeness of the reader's prefix to each copy's.
+    reduce sums the products over TP head shards, so every worker agrees."""
+    r = torch.stack(reps)
+    s = torch.stack([r @ target, (r * r).sum(1), (target @ target).expand(len(r))])
+    if reduce is not None:
+        s = reduce(s)
+    dist = 1 - s[0] / (s[1] * s[2]).sqrt().clamp_min(1e-8)
     return torch.softmax(-dist / (KNN_TAU * dist.mean() + 1e-12), 0).tolist()
 
 
-def serve(kv_caches, ops: list[tuple], reps: dict, rep_layers=None) -> None:
+def serve(
+    kv_caches, ops: list[tuple], reps: dict, rep_layers=None, reduce=None
+) -> None:
     """SPANDELTA-KNN serving. ("rep", id, prefix blocks) stores a copy's prefix
     representation; ("blend", dst, copies, rep ids, prefix blocks) writes the
     weighted mean of a span's in-context copies into dst. Copies sit at
@@ -53,7 +62,7 @@ def serve(kv_caches, ops: list[tuple], reps: dict, rep_layers=None) -> None:
         _, dst, copies, ids, pre = op
         target, known = rep(pre), [reps.get(i) for i in ids]
         knn = target is not None and all(r is not None for r in known)
-        w = rep_weights(target, known) if knn else [1 / len(copies)] * len(copies)
+        w = rep_weights(target, known, reduce) if knn else [1 / len(copies)] * len(copies)
         seen = set()
         for layer in kv_caches:
             if id(layer) in seen:
