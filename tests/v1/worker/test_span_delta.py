@@ -73,3 +73,14 @@ def test_knn_serve_blends_toward_the_nearest_prefix():
     # an unknown prefix representation falls back to the plain mean
     serve(kv, [("blend", [6], [[4], [5]], [1, -1], [7, 8])], reps)
     assert torch.allclose(kv[0][6], (kv[0][4] + kv[0][5]) / 2, atol=1e-5)
+
+
+def test_knn_serve_reads_prefix_from_given_layers():
+    torch.manual_seed(0)
+    kv = [torch.randn(12, 2, 16, 2, 8) for _ in range(4)]
+    kv[2][[0, 1, 2, 3, 7, 8]] = 0  # a sliding-window layer holds no prefix blocks
+    kv[1][7:9] = kv[1][0:2]
+    reps: dict = {}
+    serve(kv, [("rep", 1, [0, 1]), ("rep", 2, [2, 3])], reps, [kv[1]])
+    serve(kv, [("blend", [6], [[4], [5]], [1, 2], [7, 8])], reps, [kv[1]])
+    assert not torch.allclose(kv[0][6], (kv[0][4] + kv[0][5]) / 2, atol=1e-3)

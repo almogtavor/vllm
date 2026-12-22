@@ -26,14 +26,16 @@ def rep_weights(target: torch.Tensor, reps: list[torch.Tensor]) -> list[float]:
     return torch.softmax(-dist / (KNN_TAU * dist.mean() + 1e-12), 0).tolist()
 
 
-def serve(kv_caches, ops: list[tuple], reps: dict) -> None:
+def serve(kv_caches, ops: list[tuple], reps: dict, rep_layers=None) -> None:
     """SPANDELTA-KNN serving. ("rep", id, prefix blocks) stores a copy's prefix
     representation; ("blend", dst, copies, rep ids, prefix blocks) writes the
     weighted mean of a span's in-context copies into dst. Copies sit at
     span-relative positions, so they are averaged without rotation."""
     if not ops:
         return
-    mid = kv_caches[len(kv_caches) // 2]
+    # prefix block ids come from a full-attention group, so read them there
+    rep_layers = rep_layers or kv_caches
+    mid = rep_layers[len(rep_layers) // 2]
     blocks_first = mid.dim() == 5 and mid.shape[1] == 2
 
     def rep(ids):
