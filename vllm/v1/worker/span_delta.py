@@ -62,7 +62,8 @@ def serve(
         _, dst, copies, ids, pre = op
         target, known = rep(pre), [reps.get(i) for i in ids]
         knn = target is not None and all(r is not None for r in known)
-        w = rep_weights(target, known, reduce) if knn else [1 / len(copies)] * len(copies)
+        uniform = [1 / len(copies)] * len(copies)
+        w = rep_weights(target, known, reduce) if knn else uniform
         seen = set()
         for layer in kv_caches:
             if id(layer) in seen:
