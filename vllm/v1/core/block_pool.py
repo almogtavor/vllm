@@ -213,6 +213,19 @@ class BlockPool:
             cached_blocks.append(block)
         return cached_blocks
 
+    def refresh_cached_block(
+        self, block_hash: BlockHash, kv_cache_group_ids: list[int]
+    ) -> None:
+        """SPANS: move the free cached copies of `block_hash` to the back of the
+        eviction order, so a copy a hit skipped does not age out."""
+        for group_id in kv_cache_group_ids:
+            block = self.cached_block_hash_to_block.get_one_block(
+                make_block_hash_with_group_id(block_hash, group_id)
+            )
+            if block and block.ref_cnt == 0 and not block.is_null:
+                self.free_block_queue.remove(block)
+                self.free_block_queue.append(block)
+
     def cache_blocks_under_hashes(
         self,
         blocks: Sequence[KVCacheBlock],

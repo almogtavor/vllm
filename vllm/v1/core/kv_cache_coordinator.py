@@ -443,6 +443,9 @@ class KVCacheCoordinator(ABC):
                 computed[g].append(blk)
             for g in swa:
                 computed[g].append(null)
+            if key is not None:
+                # a later recompute point may fall within a window of this block
+                self.block_pool.refresh_cached_block(key, swa)
             sources.append(source)
             keys.append(key)
 
