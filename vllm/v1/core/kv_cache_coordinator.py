@@ -105,6 +105,8 @@ class KVCacheCoordinator(ABC):
         # SPANDELTA-KNN: plain hash of a span's last block -> its in-context copies
         self.delta_anchors: dict[BlockHash, list[tuple]] = {}
         self.delta_step = self.delta_reps = 0
+        # SPANS: set by the scheduler when SpanFuse is the gap policy
+        self.spanfuse_only = False
 
         # KV cache group indices that get the EAGLE last-block drop.
         self.eagle_group_ids: set[int] = {
@@ -400,9 +402,10 @@ class KVCacheCoordinator(ABC):
         falling back to its plain key (labeled PIC: its KV may not match this
         prefix); also returns each block's hit source.
         Misses before the last hit become null MISS placeholders.
-        Sliding-window groups need a block only when it is PIC or a recomputed
-        block (PIC, MISS or the suffix) lies within its window; a needed block
-        they miss turns MISS in every group."""
+        Sliding-window groups need a block only when it can be recomputed (MISS,
+        or PIC; under SpanFuse only PIC in a span with no pd hit) or such a block
+        or the suffix lies within its window; a needed block they miss turns
+        MISS in every group."""
         ms = self.single_type_managers
         full = [i for i, m in enumerate(ms) if isinstance(m, FullAttentionManager)]
         swa = [i for i, m in enumerate(ms) if isinstance(m, SlidingWindowManager)]
@@ -476,10 +479,25 @@ class KVCacheCoordinator(ABC):
                 break
             # right to left: the nearest block at or after b + 1 that is recomputed
             nxt = len(sources)
+            # SpanFuse repairs a span once per prefix: its pd hit settles it
+            stale: set[int] = set()
+            if self.spanfuse_only:
+                for s, e in request.pic_token_ranges:
+                    end = (e or request.num_tokens) // bs
+                    r = range(s // bs, min(len(sources), end))
+                    if all(sources[x] != PrefixHitSource.PD for x in r):
+                        stale.update(r)
+
+            def redo(b: int) -> bool:
+                return sources[b] == PrefixHitSource.MISS or (
+                    sources[b] == PrefixHitSource.PIC
+                    and (not self.spanfuse_only or b in stale)
+                )
+
             for b in range(len(sources) - 1, -1, -1):
                 src = sources[b]
                 if src != PrefixHitSource.MISS and computed[swa[0]][b].is_null and (
-                    src == PrefixHitSource.PIC or nxt - b <= reach
+                    redo(b) or nxt - b <= reach
                 ):
                     key = keys[b]
                     assert key is not None
@@ -490,7 +508,7 @@ class KVCacheCoordinator(ABC):
                     else:
                         for g, blk in zip(swa, blocks):
                             computed[g][b] = blk
-                if sources[b] != PrefixHitSource.PD:
+                if redo(b):
                     nxt = b
         if (
             request.spanfuse_seed

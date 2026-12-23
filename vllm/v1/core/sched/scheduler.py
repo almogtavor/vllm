@@ -297,6 +297,9 @@ class Scheduler(SchedulerInterface):
             metrics_collector=self.kv_metrics_collector,
             watermark=self.scheduler_config.watermark,
         )
+        self.kv_cache_manager.coordinator.spanfuse_only = isinstance(
+            self.gap_policy, SpanFusePolicy
+        )
         # Bind GPU block pool to the KV connector. This must happen after
         # kv_cache_manager is constructed so block_pool is available.
         if self.connector is not None:

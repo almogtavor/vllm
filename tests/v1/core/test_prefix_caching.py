@@ -4122,6 +4122,77 @@ def test_span_lookup_hybrid_sliding_window(monkeypatch):
 
 
 @pytest.mark.spans
+@pytest.mark.parametrize("spanfuse", [False, True])
+def test_span_lookup_skips_sliding_copies_spanfuse_never_recomputes(
+    monkeypatch, spanfuse
+):
+    """Under SpanFuse a lost sliding-window copy of later text, or of the rest of
+    a span its pd hit settled, no longer turns the block MISS."""
+    import vllm.envs as envs
+    from vllm.v1.core.kv_cache_utils import PrefixHitSource
+
+    monkeypatch.setattr(envs, "VLLM_V1_SPANS_ENABLED", True)
+    monkeypatch.delenv("VLLM_PREFIX_CACHE_RETENTION_INTERVAL", raising=False)
+    bs = 16
+    manager = make_kv_cache_manager(
+        make_kv_cache_config_hybrid_model(bs, 64, sliding_window_blocks=2),
+        max_model_len=8192,
+        hash_block_size=bs,
+    )
+    manager.coordinator.spanfuse_only = spanfuse
+    D, P, M = PrefixHitSource.PD, PrefixHitSource.PIC, PrefixHitSource.MISS
+
+    def req(rid):
+        # 5 prefix blocks, a 3-block span, 6 blocks of later text, one suffix token
+        sp = SamplingParams(
+            max_tokens=17,
+            extra_args={"span_starts": [5 * bs], "cross_span_starts": [8 * bs]},
+        )
+        sp.update_from_generation_config({}, eos_token_id=100)
+        return Request(
+            request_id=rid,
+            prompt_token_ids=list(range(14 * bs + 1)),
+            sampling_params=sp,
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(bs, sha256),
+        )
+
+    warm = req("warm")
+    blocks, n = manager.get_computed_blocks(warm)
+    manager.allocate_slots(warm, warm.num_tokens - n, n, blocks)
+    groups = [
+        list(m.req_to_blocks["warm"])
+        for m in manager.coordinator.single_type_managers
+    ]
+    manager.free(warm)
+    pool = manager.block_pool
+
+    # later text far from any recompute lost its sliding-window copy
+    pool._maybe_evict_cached_block(groups[1][10])
+    r = req("r")
+    blocks, n = manager.get_computed_blocks(r)
+    if spanfuse:
+        assert n == 14 * bs and r.prefix_hit_sources == [D] * 5 + [P] * 9
+        assert blocks.blocks[1][10].is_null and not blocks.blocks[0][10].is_null
+    else:
+        assert r.prefix_hit_sources[10] == M
+
+    # the span head is repaired under this prefix: the span is settled
+    for g, held in enumerate(groups):
+        pool._maybe_evict_cached_block(held[5])
+        pool.cache_blocks_under_hashes([held[5]], [r.pd_block_hashes[5]], g)
+    pool._maybe_evict_cached_block(groups[1][6])
+    r2 = req("r2")
+    blocks, n = manager.get_computed_blocks(r2)
+    if spanfuse:
+        assert n == 14 * bs and r2.prefix_hit_sources == [D] * 6 + [P] * 8
+        # only the window before the suffix is read
+        assert [b.is_null for b in blocks.blocks[1]] == [True] * 12 + [False] * 2
+    else:
+        assert r2.prefix_hit_sources[6] == M
+
+
+@pytest.mark.spans
 def test_remove_skipped_blocks_passes_interleaved_nulls():
     """The sliding-window cursor frees held blocks that sit behind span-lookup nulls."""
     bs = 16
