@@ -518,6 +518,8 @@ class KVCacheCoordinator(ABC):
                     blocks = self.block_pool.get_cached_block(key, swa)
                     if blocks is None:
                         if not changed:
+                            alt = [k is not None and self.block_pool.get_cached_block(k, swa) is not None for k in (request.block_hashes[b], request.pd_block_hashes[b] if request.pd_block_hashes and b < len(request.pd_block_hashes) else None)]
+                            logger.info("SWADIAG alt %s b=%d plain=%s pd=%s keyisplain=%s free=%d", request.request_id, b, alt[0], alt[1], key == request.block_hashes[b], self.block_pool.get_num_free_blocks())
                             logger.info("SWADIAG swamiss %s b=%d src=%s redo=%s nxt=%d n=%d first=%d stale=%d ranges=%s", request.request_id, b, src, redo(b), nxt, len(sources), first // bs, len(stale), request.pic_token_ranges[:6])
                         miss(b)
                         changed = True
