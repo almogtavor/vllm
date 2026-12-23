@@ -73,6 +73,10 @@ def test_knn_serve_blends_toward_the_nearest_prefix():
     # an unknown prefix representation falls back to the plain mean
     serve(kv, [("blend", [6], [[4], [5]], [1, -1], [7, 8])], reps)
     assert torch.allclose(kv[0][6], (kv[0][4] + kv[0][5]) / 2, atol=1e-5)
+    # with three copies, the one without a representation keeps a third
+    serve(kv, [("blend", [6], [[4], [5], [9]], [1, 2, -1], [7, 8])], reps)
+    want = (2 * (w[0] * kv[0][4] + w[1] * kv[0][5]) + kv[0][9]) / 3
+    assert torch.allclose(kv[0][6], want, atol=1e-5)
 
 
 def test_knn_serve_reads_prefix_from_given_layers():

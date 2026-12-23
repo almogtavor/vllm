@@ -61,9 +61,14 @@ def serve(
             continue
         _, dst, copies, ids, pre = op
         target, known = rep(pre), [reps.get(i) for i in ids]
-        knn = target is not None and all(r is not None for r in known)
-        uniform = [1 / len(copies)] * len(copies)
-        w = rep_weights(target, known, reduce) if knn else uniform
+        have = [j for j, r in enumerate(known) if r is not None]
+        knn = target is not None and len(have) >= 2
+        w = [1 / len(copies)] * len(copies)
+        if knn:
+            # a copy without a representation keeps its uniform share
+            wk = rep_weights(target, [known[j] for j in have], reduce)
+            for j, x in zip(have, wk):
+                w[j] = x * len(have) / len(copies)
         seen = set()
         for layer in kv_caches:
             if id(layer) in seen:
@@ -75,7 +80,10 @@ def serve(
             "SpanDelta: %d blocks blended, weights %s%s",
             len(dst),
             [round(x, 3) for x in w],
-            "" if knn else " (uniform: a prefix representation is missing)",
+            ""
+            if knn and len(have) == len(copies)
+            else f" (no prefix representation: reader {target is None},"
+            f" copies {[i for i, r in zip(ids, known) if r is None]})",
         )
 
 
