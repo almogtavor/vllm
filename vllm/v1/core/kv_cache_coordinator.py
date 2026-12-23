@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from typing import NamedTuple
 
 from vllm import envs
+from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -29,6 +30,8 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
 )
 from vllm.v1.request import Request
+
+logger = init_logger(__name__)
 
 
 DELTA_BLEND = b"\x01"  # key suffix of a reader's blended span copy
@@ -478,6 +481,8 @@ class KVCacheCoordinator(ABC):
                 for s, e in request.pic_token_ranges:
                     end = min(len(sources), (e or request.num_tokens) // bs)
                     if s // bs < end and sources[end - 1] == PrefixHitSource.MISS:
+                        if any(sources[b] != PrefixHitSource.MISS for b in range(s // bs, end)):
+                            logger.info("SWADIAG collapse %s span=(%s,%s) end=%d n=%d src=%s", request.request_id, s, e, end, len(sources), "".join(str(int(x))[0] for x in sources[s // bs:end])[-80:])
                         for b in range(s // bs, end):
                             if sources[b] != PrefixHitSource.MISS:
                                 miss(b)
@@ -516,6 +521,8 @@ class KVCacheCoordinator(ABC):
                     pd = request.pd_block_hashes[b] if own and b < len(request.pd_block_hashes) else None
                     blocks = self.block_pool.get_cached_block(key, swa, pd)
                     if blocks is None:
+                        if not changed:
+                            logger.info("SWADIAG swamiss %s b=%d src=%s redo=%s nxt=%d n=%d first=%d stale=%d ranges=%s", request.request_id, b, src, redo(b), nxt, len(sources), first // bs, len(stale), request.pic_token_ranges[:6])
                         miss(b)
                         changed = True
                     else:
