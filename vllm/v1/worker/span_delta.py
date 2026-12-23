@@ -63,12 +63,11 @@ def serve(
         target, known = rep(pre), [reps.get(i) for i in ids]
         have = [j for j, r in enumerate(known) if r is not None]
         knn = target is not None and len(have) >= 2
-        w = [1 / len(copies)] * len(copies)
-        if knn:
-            # a copy without a representation keeps its uniform share
-            wk = rep_weights(target, [known[j] for j in have], reduce)
-            for j, x in zip(have, wk):
-                w[j] = x * len(have) / len(copies)
+        # a copy without a prefix was encoded without context: it carries no delta
+        w = [0.0] * len(copies) if have else [1 / len(copies)] * len(copies)
+        wk = rep_weights(target, [known[j] for j in have], reduce) if knn else None
+        for n, j in enumerate(have):
+            w[j] = wk[n] if knn else 1 / len(have)
         seen = set()
         for layer in kv_caches:
             if id(layer) in seen:
