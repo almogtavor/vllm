@@ -28,6 +28,9 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm.v1.request import Request
+from vllm.logger import init_logger
+
+_diag = init_logger(__name__)
 
 
 class SingleTypeKVCacheManager(ABC):
@@ -818,6 +821,9 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
                     uncached_blocks.append(block)
                 else:
                     cached_blocks.append(block)
+            un = [i for i, b in enumerate(req_blocks) if b.block_hash is None and not b.is_null]
+            if un:
+                _diag.info("SWADIAG reqfree %s unhashed=%d first=%d last=%d len=%d cursor=%s", request_id, len(un), un[0], un[-1], len(req_blocks), self.num_cached_block.get(request_id))
             self.block_pool.free_blocks(cached_blocks)
             self.block_pool.free_blocks(uncached_blocks, prepend=True)
         self.num_cached_block.pop(request_id, None)
