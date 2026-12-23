@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import sys
 from collections.abc import Iterable, Sequence
 from typing import Any
 
@@ -170,6 +171,8 @@ class BlockPool:
 
         # Cache for block lookup
         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap()
+        self._dg: dict = {}
+        self._dn = 0
 
         # To represent a placeholder block with block_id=0.
         # The ref_cnt of null_block is not maintained, needs special care to
@@ -228,6 +231,8 @@ class BlockPool:
             )
             blk.block_hash = block_hash_with_group_id
             self.cached_block_hash_to_block.insert(block_hash_with_group_id, blk)
+            f = sys._getframe(1)
+            self._dg.setdefault(block_hash_with_group_id, []).append(("w:%s:%d" % (f.f_code.co_name[-14:], f.f_lineno), self._dn))
 
     def pin_blocks(self, blocks: Iterable[KVCacheBlock]) -> int:
         """SPANS: hold one pool reference on shared span blocks, so they are
@@ -352,6 +357,7 @@ class BlockPool:
             )
             blk.block_hash = block_hash_with_group_id
             self.cached_block_hash_to_block.insert(block_hash_with_group_id, blk)
+            self._dg.setdefault(block_hash_with_group_id, []).append(("w:full", self._dn))
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))
 
@@ -418,6 +424,7 @@ class BlockPool:
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        self._dn += num_blocks
 
         # In order to only iterate the list once, we duplicated code a bit
         if self.enable_caching:
@@ -460,6 +467,7 @@ class BlockPool:
             # eviction is not needed
             return False
 
+        self._dg.setdefault(block_hash, []).append(("ev", self._dn))
         block.reset_hash()
 
         if self.enable_kv_cache_events:
