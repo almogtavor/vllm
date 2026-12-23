@@ -608,8 +608,12 @@ def _schedule_spanfuse_probe(
         for s, e in ranges
         if s not in request.spanfuse_settled
     ]
-    # whole span or zero budget: importance cannot change the selection, so skip the scoring pass
-    if all(b >= n for b, n in budgets) or all(b <= 0 for b, _ in budgets):
+    # whole span, zero budget or all-anchor budget: importance cannot change the selection, so skip the scoring pass
+    if (
+        all(b >= n for b, n in budgets)
+        or all(b <= 0 for b, _ in budgets)
+        or all(b // bs <= sched.gap_policy.anchor_blocks for b, _ in budgets)
+    ):
         request.qcfuse_importance = [0.0] * num_computed_tokens
         return NO_SPAN_GAPS
     qids = [

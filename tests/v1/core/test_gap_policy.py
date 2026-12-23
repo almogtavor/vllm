@@ -558,6 +558,18 @@ def test_spanfuse_otf_warm_then_probe(monkeypatch):
     out.clear()
     call(128)
     assert out == []
+    # so does a budget made of anchor blocks only: the span head is repaired
+    sched.gap_policy.anchor_blocks, req.spanfuse_rho, req.spanfuse_state = 2, 0.5, None
+    queue.add_request(req)
+    out.clear()
+    nsched.clear()
+    call(128)
+    assert out == [] and req.qcfuse_importance == [0.0] * 128
+    req.spanfuse_state, req.span_gaps_selection = "measured", None
+    queue.add_request(req)
+    call(128)
+    assert [(g.gap_start, g.gap_start + nsched[g.req_id]) for g in out] == [(64, 96)]
+    sched.gap_policy.anchor_blocks = 1
     # a partial share is scored even when the server k covers the span
     sched.gap_policy.k_per_span = 64
     req.spanfuse_rho, req.spanfuse_state, req.span_gaps_selection = 0.5, None, None
