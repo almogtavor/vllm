@@ -3943,6 +3943,49 @@ def test_seed_drops_a_span_that_hits_only_its_header(monkeypatch, seed):
 
 
 @pytest.mark.spans
+@pytest.mark.parametrize("cold_span", [False, True])
+def test_seed_lookup_ends_at_a_hole_before_a_cold_span(monkeypatch, cold_span):
+    """A seed encodes a cold span in its real context, so text missing before it
+    must be computed first: the lookup ends at the first hole. With no cold span
+    ahead the hits behind the hole stay."""
+    import vllm.envs as envs
+
+    monkeypatch.setattr(envs, "VLLM_V1_SPANS_ENABLED", True)
+    bs = 16
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(bs, 64), max_model_len=8192, hash_block_size=bs
+    )
+
+    def req(rid, text, tail):
+        args = {"span_starts": [4 * bs], "cross_span_starts": [6 * bs]}
+        if tail:
+            args = {"span_starts": [4 * bs, 7 * bs], "cross_span_starts": [6 * bs]}
+        sp = SamplingParams(max_tokens=17, extra_args=args)
+        sp.update_from_generation_config({}, eos_token_id=100)
+        ids = list(range(2 * bs)) + text + list(range(1000, 1000 + 2 * bs))
+        ids += list(range(3000, 3000 + bs)) + tail + [7]
+        r = Request(
+            request_id=rid,
+            prompt_token_ids=ids,
+            sampling_params=sp,
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(bs, sha256),
+        )
+        r.spanfuse_seed = True
+        return r
+
+    first = req("first", list(range(500, 500 + 2 * bs)), [])
+    blocks, n = manager.get_computed_blocks(first)
+    manager.allocate_slots(first, first.num_tokens - n, n, blocks)
+    manager.free(first)
+
+    tail = list(range(2000, 2000 + 2 * bs)) if cold_span else []
+    other = req("other", list(range(600, 600 + 2 * bs)), tail)
+    _, n = manager.get_computed_blocks(other)
+    assert n == (2 * bs if cold_span else 6 * bs)
+
+
+@pytest.mark.spans
 def test_spanfuse_probe_miss_copies_stay_private(monkeypatch):
     """A delayed probe swaps its MISS blocks to fresh hash-less copies that the
     repair step rewrites in place, so no other prefix may ever hit them."""

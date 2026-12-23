@@ -82,7 +82,8 @@ def serve(
             ""
             if knn and len(have) == len(copies)
             else f" (no prefix representation: reader {target is None},"
-            f" copies {[i for i, r in zip(ids, known) if r is None]})",
+            f" copies {[i for i, r in zip(ids, known) if r is None]},"
+            f" of them stored empty {[i for i in ids if i in reps and reps[i] is None]})",
         )
 
 

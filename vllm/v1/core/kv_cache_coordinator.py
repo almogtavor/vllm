@@ -492,6 +492,22 @@ class KVCacheCoordinator(ABC):
                             computed[g][b] = blk
                 if sources[b] != PrefixHitSource.PD:
                     nxt = b
+        if (
+            request.spanfuse_seed
+            and not request.spanfuse_otf_warmed
+            and PrefixHitSource.MISS in sources
+            and any(
+                s >= len(sources) * bs
+                and s % bs == 0
+                and (e or request.num_tokens) // bs * bs > s
+                for s, e in request.pic_token_ranges
+            )
+        ):
+            # a cold span ahead is encoded in context: everything from the first hole is recomputed
+            cut = sources.index(PrefixHitSource.MISS)
+            for c in computed:
+                del c[cut:]
+            del sources[cut:]
         request.delta_role = None
         if knn:
             self._delta_classify(request, computed, sources, plain, bs)

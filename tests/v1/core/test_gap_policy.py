@@ -602,6 +602,7 @@ def test_spanfuse_seed_encodes_in_context_under_plain_key(monkeypatch):
     blocks = MagicMock()
     blocks.get_block_ids.return_value = ([0] * 11,)
     pool = MagicMock()
+    pool.get_cached_block.return_value = None
     sched = SimpleNamespace(
         gap_policy=SpanFusePolicy(k_per_span=0, rho=0.25),
         block_size=16,
@@ -660,6 +661,18 @@ def test_spanfuse_seed_encodes_in_context_under_plain_key(monkeypatch):
         )
         assert req2.spanfuse_state == "otf" and req2.spanfuse_seeded == set(), starts
         assert pool.cache_blocks_under_hashes.call_args[0][1] == hashes[4:8], starts
+
+    # a span that already has a cached copy is recomputed behind a hole: not this request's own
+    req3 = make_span_request(176, span_starts=[64], cross_span_starts=[128])
+    req3.status, req3.spanfuse_seed = None, True
+    req3.block_hashes, req3.pd_block_hashes = req.block_hashes, req.pd_block_hashes
+    req3.prefix_hit_sources = [S] * 4
+    pool.get_cached_block.return_value = ["older"]
+    queue.add_request(req3)
+    schedule_span_gaps(
+        sched, req3, True, 64, 0, 64, MagicMock(), 8192, nsched, out, set(), queue, skipped
+    )
+    assert req3.spanfuse_state == "otf" and req3.spanfuse_seeded == set()
 
 
 def test_rewritten_miss_blocks_are_keyed_at_repair(monkeypatch):
