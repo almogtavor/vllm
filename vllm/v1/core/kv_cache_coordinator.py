@@ -524,6 +524,9 @@ class KVCacheCoordinator(ABC):
                         if not changed:
                             alt = [k is not None and self.block_pool.get_cached_block(k, swa) is not None for k in (request.block_hashes[b], request.pd_block_hashes[b] if request.pd_block_hashes and b < len(request.pd_block_hashes) else None)]
                             logger.info("SWADIAG alt %s b=%d plain=%s pd=%s keyisplain=%s free=%d", request.request_id, b, alt[0], alt[1], key == request.block_hashes[b], self.block_pool.get_num_free_blocks())
+                            from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id as _mk
+                            led = {"%s%d.g%d" % (nm, bb, g): self.block_pool._dg.get(_mk(kk, g), [])[-4:] for bb in (b - 1, b, b + 1) if 0 <= bb < len(request.block_hashes) for nm, kk in (("p", request.block_hashes[bb]), ("d", request.pd_block_hashes[bb] if request.pd_block_hashes and bb < len(request.pd_block_hashes) else None)) if kk is not None for g in (full[0], swa[0])}
+                            logger.info("SWADIAG ledger %s b=%d now=%d %s", request.request_id, b, self.block_pool._dn, led)
                             logger.info("SWADIAG swamiss %s b=%d src=%s redo=%s nxt=%d n=%d first=%d stale=%d ranges=%s", request.request_id, b, src, redo(b), nxt, len(sources), first // bs, len(stale), request.pic_token_ranges[:6])
                         miss(b)
                         changed = True
