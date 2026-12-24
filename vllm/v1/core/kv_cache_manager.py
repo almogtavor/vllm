@@ -399,11 +399,12 @@ class KVCacheManager:
         ):
             floor = None
         if floor is None and request.spanfuse_seed and not num_external_computed_tokens:
-            # the next step's hit ends at this prompt's last full block and needs
-            # the window copies before it. Ceiling: a long generation holds one
-            # extra window block per 16 tokens; free them from the left if that binds
+            # the next step's hit ends one block before this prompt's last full
+            # block (the template's closing tokens are not re-sent) and needs the
+            # window copies before it. Ceiling: a closing suffix over one block;
+            # upgrade path: take the suffix length from the chat template
             bs = self.coordinator.block_pool.hash_block_size
-            floor = request.num_prompt_tokens // bs * bs
+            floor = max(request.num_prompt_tokens // bs - 1, 0) * bs
 
         def skip(n: int) -> int:
             return n if floor is None else min(n, floor)

@@ -47,5 +47,5 @@ def test_generation_keeps_the_window_before_the_prompt_end(monkeypatch, seed, ex
         if isinstance(m, SlidingWindowManager)
     )
     held = [not b.is_null for b in m.req_to_blocks["a"][:14]]
-    assert held[10:] == [seed] * 4
+    assert held[9:] == [seed] * 5
     assert not any(held[:9])
