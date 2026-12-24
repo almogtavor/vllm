@@ -399,10 +399,11 @@ class KVCacheManager:
         ):
             floor = None
         if floor is None and request.spanfuse_seed and not num_external_computed_tokens:
-            # the next step's hit ends at this prompt's end and needs the window
-            # copies before it. Ceiling: a long generation holds one extra window
-            # block per 16 tokens; free them from the left if that binds
-            floor = request.num_prompt_tokens
+            # the next step's hit ends at this prompt's last full block and needs
+            # the window copies before it. Ceiling: a long generation holds one
+            # extra window block per 16 tokens; free them from the left if that binds
+            bs = self.coordinator.block_pool.hash_block_size
+            floor = request.num_prompt_tokens // bs * bs
 
         def skip(n: int) -> int:
             return n if floor is None else min(n, floor)
