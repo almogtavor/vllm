@@ -60,16 +60,20 @@ class BlockHashToBlockMap:
             BlockHashWithGroupId, KVCacheBlock | dict[int, KVCacheBlock]
         ] = {}
 
-    def get_one_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
+    def get_one_block(
+        self, key: BlockHashWithGroupId, pd: BlockHash | None = None
+    ) -> KVCacheBlock | None:
         """
-        Gets any block with the given block hash key.
+        Gets any block with the given block hash key; SPANS: the copy computed
+        under prefix hash `pd` first, when there is one.
         """
         blocks = self._cache.get(key)
         if blocks is not None:
             if isinstance(blocks, KVCacheBlock):
                 return blocks
             if isinstance(blocks, dict):
-                return next(iter(blocks.values()))
+                own = (b for b in blocks.values() if pd is not None and b.seed_pd == pd)
+                return next(own, None) or next(iter(blocks.values()))
             self._unexpected_blocks_type(blocks)
         return None
 
@@ -187,7 +191,10 @@ class BlockPool:
         self.pin_relief = False
 
     def get_cached_block(
-        self, block_hash: BlockHash, kv_cache_group_ids: list[int]
+        self,
+        block_hash: BlockHash,
+        kv_cache_group_ids: list[int],
+        pd: BlockHash | None = None,
     ) -> list[KVCacheBlock] | None:
         """Get the cached block by the block hash for each group in
         `kv_cache_group_ids`, or None if cache miss for any group.
@@ -206,12 +213,25 @@ class BlockPool:
                 block_hash, group_id
             )
             block = self.cached_block_hash_to_block.get_one_block(
-                block_hash_with_group_id
+                block_hash_with_group_id, pd
             )
             if not block:
                 return None
             cached_blocks.append(block)
         return cached_blocks
+
+    def refresh_cached_block(
+        self, block_hash: BlockHash, kv_cache_group_ids: list[int]
+    ) -> None:
+        """SPANS: move the free cached copies of `block_hash` to the back of the
+        eviction order, so a copy a hit skipped does not age out."""
+        for group_id in kv_cache_group_ids:
+            block = self.cached_block_hash_to_block.get_one_block(
+                make_block_hash_with_group_id(block_hash, group_id)
+            )
+            if block and block.ref_cnt == 0 and not block.is_null:
+                self.free_block_queue.remove(block)
+                self.free_block_queue.append(block)
 
     def cache_blocks_under_hashes(
         self,
@@ -281,6 +301,12 @@ class BlockPool:
             self.free_blocks(idle)
         return self.get_num_free_blocks()
 
+    def mark_exact(self, pairs) -> None:
+        """SPANS: record the prefix (pd hash) each block was computed under."""
+        for blk, pd in pairs:
+            if not blk.is_null:
+                blk.seed_pd = pd
+
     def cache_full_blocks(
         self,
         request: Request,
@@ -334,6 +360,11 @@ class BlockPool:
             )
 
         new_block_hashes = block_hashes[num_cached_blocks:]
+        pd = (
+            getattr(request, "pd_block_hashes", None)
+            if block_size == self.hash_block_size
+            else None
+        )
         new_hashes: list[ExternalBlockHash] | None = (
             [] if self.enable_kv_cache_events else None
         )
@@ -351,6 +382,9 @@ class BlockPool:
                 block_hash, kv_cache_group_id
             )
             blk.block_hash = block_hash_with_group_id
+            # SPANS: computed in this request's context, so exact for its prefix
+            if pd is not None and num_cached_blocks + i < len(pd):
+                blk.seed_pd = pd[num_cached_blocks + i]
             self.cached_block_hash_to_block.insert(block_hash_with_group_id, blk)
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))

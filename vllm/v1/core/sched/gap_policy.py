@@ -17,8 +17,10 @@ from vllm import envs
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.qcfuse import QCFUSE_MAX_QUERY_TOKENS, spanfuse_query_ids
+from vllm.v1.core.kv_cache_coordinator import DELTA_BLEND
 from vllm.v1.core.kv_cache_utils import PrefixHitSource
 from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.scheduler import Scheduler
@@ -28,6 +30,19 @@ logger = init_logger(__name__)
 
 # Sentinel: request has no span gaps, so the caller schedules it normally.
 NO_SPAN_GAPS = object()
+DELTA_PRE_BLOCKS = 16  # prefix blocks before a span that describe its reader
+
+
+def _delta_pre(kvm, groups, b0: int) -> list[int]:
+    """Ids of the prefix blocks before block b0, from a full-attention group
+    (a sliding-window group drops them)."""
+    ms = kvm.coordinator.single_type_managers
+    g = next((i for i, m in enumerate(ms) if isinstance(m, FullAttentionManager)), 0)
+    return [
+        b.block_id
+        for b in groups[g][max(0, b0 - DELTA_PRE_BLOCKS) : b0]
+        if not b.is_null
+    ]
 
 
 def split_gaps_for_budget(
@@ -303,7 +318,61 @@ def _schedule_spanfuse_otf_warm(
     if not spans or num_external_computed_tokens:
         return NO_SPAN_GAPS
     sources = request.prefix_hit_sources or []
+    kvm = sched.kv_cache_manager
+    role = request.delta_role
+    if role and (spans[0] != role[1:3] or num_computed_tokens > role[1]):
+        role = None
+    if role:
+        # SPANDELTA-KNN: one span per round, the next lookup plans the next one
+        spans = spans[:1]
+        request.delta_rounds += 1
     end = spans[-1][1]
+    if role and role[0] == "blend":
+        held = [b for a in role[3] for b in a]
+        kvm.block_pool.touch(held)
+        blocks = kvm.allocate_slots(
+            request,
+            end - num_computed_tokens,
+            num_new_computed_tokens=num_new_local_computed_tokens,
+            new_computed_blocks=new_computed_blocks,
+            delay_cache_blocks=True,
+        )
+        request.spanfuse_otf_warmed = False
+        if blocks is None:
+            kvm.block_pool.free_blocks(held)
+            request.delta_rounds -= 1
+            return None
+        # the worker reads the copies this step, so they stay held until the next
+        kvm.spanshift_held.extend(held)
+        groups = kvm.coordinator.get_blocks(request.request_id)
+        lo, hi, pre = role[1] // bs, end // bs, num_computed_tokens // bs
+        for g, req_blocks in enumerate(groups):
+            kvm.block_pool.cache_blocks_under_hashes(
+                req_blocks[lo:hi],
+                [request.pd_block_hashes[b] + DELTA_BLEND for b in range(lo, hi)],
+                g,
+            )
+        kvm.span_delta_ops.append(
+            (
+                "blend",
+                [b.block_id for req_blocks in groups for b in req_blocks[lo:hi]],
+                [[b.block_id for b in a] for a in role[3]],
+                role[4],
+                _delta_pre(kvm, groups, pre),
+            )
+        )
+        logger.info(
+            "SpanDelta: span of %d tokens blended from %d copies in %s",
+            end - role[1],
+            len(role[3]),
+            request.request_id,
+        )
+        # no forward pass: the worker writes the blend, the next lookup hits it
+        request.num_computed_tokens = num_computed_tokens
+        request.spanfuse_state = "otf"
+        request_queue.pop_request()
+        step_skipped_waiting.prepend_request(request)
+        return token_budget
     pol = sched.gap_policy
     seed = request.spanfuse_seed
     # every earlier span was repaired under this prefix, so an in-context encode reads exact KV
@@ -326,6 +395,7 @@ def _schedule_spanfuse_otf_warm(
         work = end - num_computed_tokens
         if work > token_budget:
             request.spanfuse_otf_warmed = False
+            request.delta_rounds -= bool(role)
             return None
         blocks = sched.kv_cache_manager.allocate_slots(
             request,
@@ -336,13 +406,15 @@ def _schedule_spanfuse_otf_warm(
         )
         if blocks is None:
             request.spanfuse_otf_warmed = False
+            request.delta_rounds -= bool(role)
             return None
         group_blocks = sched.kv_cache_manager.coordinator.get_blocks(request.request_id)
         first = min(request.span_starts)
         idx = range(num_computed_tokens // bs, end // bs)
+        # an anchor is one more in-context copy: it must not replace the shared one
         hashes = [
             request.pd_block_hashes[b]
-            if b * bs >= first and not seed
+            if b * bs >= first and (not seed or role)
             else request.block_hashes[b]
             for b in idx
         ]
@@ -358,6 +430,17 @@ def _schedule_spanfuse_otf_warm(
                 for s, e in spans
                 for b in range(s // bs, e // bs)
             )
+        if seed and envs.VLLM_V1_SPANS_DELTA_ANCHORS >= 2:
+            # the reader is described by the cached text before this encode
+            pre = _delta_pre(kvm, group_blocks, num_computed_tokens // bs)
+            for s, e in spans:
+                rep = kvm.coordinator.delta_register(
+                    request,
+                    [b for g in group_blocks for b in g[s // bs : e // bs]],
+                    e // bs,
+                )
+                kvm.span_delta_ops.append(("rep", rep, pre))
+            request.spanfuse_otf_warmed = not role
         if seed and prefix_exact:
             # a block hash shared by two spans here resolves to the first one's copy
             n = Counter(request.block_hashes[b] for b in idx)
@@ -366,12 +449,19 @@ def _schedule_spanfuse_otf_warm(
                 for s, e in spans
                 if all(n[request.block_hashes[b]] == 1 for b in range(s // bs, e // bs))
             }
+            pool.mark_exact(
+                (req_blocks[b], request.pd_block_hashes[b])
+                for req_blocks in group_blocks
+                for s, e in spans
+                if s in request.spanfuse_seeded
+                for b in range(s // bs, e // bs)
+            )
         logger.info(
             "SpanFuse: %d cold spans (%d tokens) encoded in context in %s%s",
             len(spans),
             work,
             request.request_id,
-            " (seed)" if seed else "",
+            " (anchor)" if role else " (seed)" if seed else "",
         )
         request.num_computed_tokens = num_computed_tokens
         parent_nrd = NewRequestData.from_request(
@@ -515,8 +605,12 @@ def _schedule_spanfuse_probe(
         for s, e in ranges
         if s not in request.spanfuse_settled
     ]
-    # whole span or zero budget: importance cannot change the selection, so skip the scoring pass
-    if all(b >= n for b, n in budgets) or all(b <= 0 for b, _ in budgets):
+    # whole span, zero budget or all-anchor budget: importance cannot change the selection, so skip the scoring pass
+    if (
+        all(b >= n for b, n in budgets)
+        or all(b <= 0 for b, _ in budgets)
+        or all(b // bs <= sched.gap_policy.anchor_blocks for b, _ in budgets)
+    ):
         request.qcfuse_importance = [0.0] * num_computed_tokens
         return NO_SPAN_GAPS
     qids = [

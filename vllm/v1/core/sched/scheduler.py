@@ -297,6 +297,9 @@ class Scheduler(SchedulerInterface):
             metrics_collector=self.kv_metrics_collector,
             watermark=self.scheduler_config.watermark,
         )
+        self.kv_cache_manager.coordinator.spanfuse_only = isinstance(
+            self.gap_policy, SpanFusePolicy
+        )
         # Bind GPU block pool to the KV connector. This must happen after
         # kv_cache_manager is constructed so block_pool is available.
         if self.connector is not None:
@@ -419,6 +422,7 @@ class Scheduler(SchedulerInterface):
         if kvm.spanshift_held:
             kvm.block_pool.free_blocks(kvm.spanshift_held)
             kvm.spanshift_held = []
+        kvm.coordinator.delta_step = self.current_step
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -1160,8 +1164,9 @@ class Scheduler(SchedulerInterface):
             new_block_ids_to_zero=new_block_ids_to_zero,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             spanshift_pairs=kvm.spanshift_pairs or None,
+            span_delta_ops=kvm.span_delta_ops or None,
         )
-        kvm.spanshift_pairs = []
+        kvm.spanshift_pairs, kvm.span_delta_ops = [], []
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
