@@ -14,7 +14,8 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
 
 @pytest.mark.parametrize("seed", [True, False])
-def test_generation_keeps_the_window_before_the_prompt_end(monkeypatch, seed):
+@pytest.mark.parametrize("extra", [0, 15])
+def test_generation_keeps_the_window_before_the_prompt_end(monkeypatch, seed, extra):
     monkeypatch.setattr(envs, "VLLM_V1_SPANS_ENABLED", True)
     monkeypatch.setattr(envs, "VLLM_V1_SPANS_SPANFUSE_SEED", seed)
     init_none_hash(sha256)
@@ -28,7 +29,7 @@ def test_generation_keeps_the_window_before_the_prompt_end(monkeypatch, seed):
     sp.update_from_generation_config({}, eos_token_id=100000)
     r = Request(
         request_id="a",
-        prompt_token_ids=list(range(1000, 1000 + 14 * bs)),
+        prompt_token_ids=list(range(1000, 1000 + 14 * bs + extra)),
         sampling_params=sp,
         pooling_params=None,
         block_hasher=get_request_block_hasher(bs, sha256),
