@@ -404,6 +404,8 @@ class KVCacheManager:
             # extra window block per 16 tokens; free them from the left if that binds
             bs = self.coordinator.block_pool.hash_block_size
             floor = request.num_prompt_tokens // bs * bs
+        if request.num_computed_tokens < request.num_prompt_tokens:
+            logger.info("SWADIAG floor %s P=%d comp=%d floor=%s spanfloor=%s ext=%d", request.request_id, request.num_prompt_tokens, request.num_computed_tokens, floor, request.span_swa_floor, num_external_computed_tokens)
 
         def skip(n: int) -> int:
             return n if floor is None else min(n, floor)
