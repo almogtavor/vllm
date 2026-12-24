@@ -398,6 +398,11 @@ class KVCacheManager:
             or request.num_computed_tokens >= request.num_prompt_tokens
         ):
             floor = None
+        if floor is None and request.spanfuse_seed and not num_external_computed_tokens:
+            # the next step's hit ends at this prompt's end and needs the window
+            # copies before it. Ceiling: a long generation holds one extra window
+            # block per 16 tokens; free them from the left if that binds
+            floor = request.num_prompt_tokens
 
         def skip(n: int) -> int:
             return n if floor is None else min(n, floor)
