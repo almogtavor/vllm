@@ -530,7 +530,7 @@ class KVCacheCoordinator(ABC):
                             from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id as _mk
                             led = {"%s%d.g%d" % (nm, bb, g): self.block_pool._dg.get(_mk(kk, g), [])[-4:] for bb in (b - 1, b, b + 1) if 0 <= bb < len(request.block_hashes) for nm, kk in (("p", request.block_hashes[bb]), ("d", request.pd_block_hashes[bb] if request.pd_block_hashes and bb < len(request.pd_block_hashes) else None)) if kk is not None for g in (full[0], swa[0])}
                             logger.info("SWADIAG ledger %s b=%d now=%d %s", request.request_id, b, self.block_pool._dn, led)
-                            logger.info("SWADIAG swamiss %s b=%d src=%s redo=%s nxt=%d n=%d first=%d stale=%d ranges=%s", request.request_id, b, src, redo(b), nxt, len(sources), first // bs, len(stale), request.pic_token_ranges[:6])
+                            logger.info("SWADIAG swamiss %s b=%d src=%s redo=%s nxt=%d n=%d first=%d stale=%d ranges=%s walkmiss=%s walk=%s", request.request_id, b, src, redo(b), nxt, len(sources), first // bs, len(stale), request.pic_token_ranges[:6], _w0[:6], _wsrc[:700])
                         miss(b)
                         changed = True
                     else:
