@@ -459,6 +459,13 @@ def _schedule_spanfuse_otf_warm(
                 if all(n[request.block_hashes[b]] == 1 for b in range(s // bs, e // bs))
                 and s not in stale
             }
+            pool.mark_exact(
+                (req_blocks[b], request.pd_block_hashes[b])
+                for req_blocks in group_blocks
+                for s, e in spans
+                if s in request.spanfuse_seeded
+                for b in range(s // bs, e // bs)
+            )
         logger.info(
             "SpanFuse: %d cold spans (%d tokens) encoded in context in %s%s",
             len(spans),

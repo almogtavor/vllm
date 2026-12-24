@@ -294,6 +294,12 @@ class BlockPool:
             self.free_blocks(idle)
         return self.get_num_free_blocks()
 
+    def mark_exact(self, pairs) -> None:
+        """SPANS: record the prefix (pd hash) each block was computed under."""
+        for blk, pd in pairs:
+            if not blk.is_null:
+                blk.seed_pd = pd
+
     def cache_full_blocks(
         self,
         request: Request,
@@ -347,6 +353,11 @@ class BlockPool:
             )
 
         new_block_hashes = block_hashes[num_cached_blocks:]
+        pd = (
+            getattr(request, "pd_block_hashes", None)
+            if block_size == self.hash_block_size
+            else None
+        )
         new_hashes: list[ExternalBlockHash] | None = (
             [] if self.enable_kv_cache_events else None
         )
@@ -364,6 +375,9 @@ class BlockPool:
                 block_hash, kv_cache_group_id
             )
             blk.block_hash = block_hash_with_group_id
+            # SPANS: computed in this request's context, so exact for its prefix
+            if pd is not None and num_cached_blocks + i < len(pd):
+                blk.seed_pd = pd[num_cached_blocks + i]
             self.cached_block_hash_to_block.insert(block_hash_with_group_id, blk)
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))

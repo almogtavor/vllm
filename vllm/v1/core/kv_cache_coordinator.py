@@ -433,7 +433,13 @@ class KVCacheCoordinator(ABC):
                 key = request.block_hashes[i]
                 blocks = self.block_pool.get_cached_block(key, full)
                 source = PrefixHitSource.PD
-                if in_span:
+                # a copy computed under this exact prefix is this prefix's own KV
+                if in_span and not (
+                    request.spanfuse_seed
+                    and blocks is not None
+                    and i < len(request.pd_block_hashes)
+                    and blocks[0].seed_pd == request.pd_block_hashes[i]
+                ):
                     source = PrefixHitSource.PIC
                     plain.add(i)
             if blocks is None:
