@@ -460,6 +460,9 @@ class KVCacheCoordinator(ABC):
             sources.append(source)
             keys.append(key)
 
+        _w0 = [b for b, x in enumerate(sources) if x == PrefixHitSource.MISS]
+        _wsrc = "".join(str(int(x))[0] for x in sources)
+
         def miss(b: int) -> None:
             for c in computed:
                 c[b] = null
@@ -548,6 +551,10 @@ class KVCacheCoordinator(ABC):
         ):
             # a cold span ahead is encoded in context: everything from the first hole is recomputed
             cut = sources.index(PrefixHitSource.MISS)
+            from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id as _mk2
+            _b = _w0[0] if _w0 else cut
+            _led = {"%s%d.g%d" % (nm, bb, g): self.block_pool._dg.get(_mk2(kk, g), [])[-4:] for bb in (_b - 1, _b, _b + 1) if 0 <= bb < len(request.block_hashes) for nm, kk in (("p", request.block_hashes[bb]), ("d", request.pd_block_hashes[bb] if request.pd_block_hashes and bb < len(request.pd_block_hashes) else None)) if kk is not None for g in ([full[0]] + list(swa[:1]))}
+            logger.info("SWADIAG cut %s cut=%d n=%d walkmiss=%d walkfirst=%s first=%d now=%d free=%d ranges=%s walk=%s led=%s", request.request_id, cut, len(sources), len(_w0), _w0[:4], first // bs, self.block_pool._dn, self.block_pool.get_num_free_blocks(), [(a // bs, (z or request.num_tokens) // bs) for a, z in request.pic_token_ranges][:40], _wsrc[:700], _led)
             for c in computed:
                 del c[cut:]
             del sources[cut:]
