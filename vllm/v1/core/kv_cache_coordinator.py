@@ -431,7 +431,9 @@ class KVCacheCoordinator(ABC):
                     source = PrefixHitSource.PIC
             if blocks is None:
                 key = request.block_hashes[i]
-                blocks = self.block_pool.get_cached_block(key, full)
+                own = in_span and request.spanfuse_seed
+                pd = request.pd_block_hashes[i] if own and i < len(request.pd_block_hashes) else None
+                blocks = self.block_pool.get_cached_block(key, full, pd)
                 source = PrefixHitSource.PD
                 # a copy computed under this exact prefix is this prefix's own KV
                 if in_span and not (
@@ -510,7 +512,9 @@ class KVCacheCoordinator(ABC):
                 ):
                     key = keys[b]
                     assert key is not None
-                    blocks = self.block_pool.get_cached_block(key, swa)
+                    own = request.spanfuse_seed and src == PrefixHitSource.PD and b * bs >= first
+                    pd = request.pd_block_hashes[b] if own and b < len(request.pd_block_hashes) else None
+                    blocks = self.block_pool.get_cached_block(key, swa, pd)
                     if blocks is None:
                         miss(b)
                         changed = True

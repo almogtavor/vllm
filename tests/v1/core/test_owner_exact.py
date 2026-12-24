@@ -58,3 +58,15 @@ def test_span_computed_under_a_prefix_reads_as_exact_for_that_prefix(monkeypatch
     d = req("d", base + list(range(9000, 9040)), seed=False)
     manager.get_computed_blocks(d)
     assert all(s == PrefixHitSource.PIC for s in d.prefix_hit_sources[5:10])
+    # c recomputes the span itself: its next step reads its own copy, not a's
+    blocks, n = manager.get_computed_blocks(c)
+    manager.allocate_slots(c, c.num_tokens, 0, manager.empty_kv_cache_blocks)
+    c.num_computed_tokens = c.num_tokens
+    manager.free(c)
+    e = req("e", list(c.prompt_token_ids) + list(range(9000, 9040)))
+    manager.get_computed_blocks(e)
+    assert all(s == PrefixHitSource.PD for s in e.prefix_hit_sources[5:10])
+    # and a's session still reads a's copy
+    f = req("f", base + list(range(9000, 9040)))
+    manager.get_computed_blocks(f)
+    assert all(s == PrefixHitSource.PD for s in f.prefix_hit_sources[5:10])

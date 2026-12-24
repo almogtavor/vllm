@@ -418,15 +418,6 @@ def _schedule_spanfuse_otf_warm(
             else request.block_hashes[b]
             for b in idx
         ]
-        # a span recomputed behind a hole stays behind its older cached copy at the next lookup
-        stale = {
-            s
-            for s, _ in spans
-            if any(
-                kvm.block_pool.get_cached_block(hashes[s // bs - idx[0]], [g])
-                for g in range(len(group_blocks))
-            )
-        }
         for g, req_blocks in enumerate(group_blocks):
             sched.kv_cache_manager.block_pool.cache_blocks_under_hashes(
                 [req_blocks[b] for b in idx], hashes, g
@@ -457,7 +448,6 @@ def _schedule_spanfuse_otf_warm(
                 s
                 for s, e in spans
                 if all(n[request.block_hashes[b]] == 1 for b in range(s // bs, e // bs))
-                and s not in stale
             }
             pool.mark_exact(
                 (req_blocks[b], request.pd_block_hashes[b])

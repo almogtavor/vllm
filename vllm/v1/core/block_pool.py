@@ -60,16 +60,20 @@ class BlockHashToBlockMap:
             BlockHashWithGroupId, KVCacheBlock | dict[int, KVCacheBlock]
         ] = {}
 
-    def get_one_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
+    def get_one_block(
+        self, key: BlockHashWithGroupId, pd: BlockHash | None = None
+    ) -> KVCacheBlock | None:
         """
-        Gets any block with the given block hash key.
+        Gets any block with the given block hash key; SPANS: the copy computed
+        under prefix hash `pd` first, when there is one.
         """
         blocks = self._cache.get(key)
         if blocks is not None:
             if isinstance(blocks, KVCacheBlock):
                 return blocks
             if isinstance(blocks, dict):
-                return next(iter(blocks.values()))
+                own = (b for b in blocks.values() if pd is not None and b.seed_pd == pd)
+                return next(own, None) or next(iter(blocks.values()))
             self._unexpected_blocks_type(blocks)
         return None
 
@@ -187,7 +191,10 @@ class BlockPool:
         self.pin_relief = False
 
     def get_cached_block(
-        self, block_hash: BlockHash, kv_cache_group_ids: list[int]
+        self,
+        block_hash: BlockHash,
+        kv_cache_group_ids: list[int],
+        pd: BlockHash | None = None,
     ) -> list[KVCacheBlock] | None:
         """Get the cached block by the block hash for each group in
         `kv_cache_group_ids`, or None if cache miss for any group.
@@ -206,7 +213,7 @@ class BlockPool:
                 block_hash, group_id
             )
             block = self.cached_block_hash_to_block.get_one_block(
-                block_hash_with_group_id
+                block_hash_with_group_id, pd
             )
             if not block:
                 return None
