@@ -93,3 +93,36 @@ def test_sights_sync_between_processes_through_the_file(tmp_path):
         time.sleep(0.05)
     assert b.recurring("h2", "doc") is True
     assert len(told) == 1
+
+
+def test_a_peer_that_boots_later_still_gets_the_message(monkeypatch, tmp_path):
+    import http.server
+    import socket
+    import threading
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    monkeypatch.setenv("VLLM_V1_SPANS_PEERS", f"http://127.0.0.1:{port}")
+    cs = _chat_spans(monkeypatch, tmp_path, "recurring")
+    cs._tell("/v1/spans/seen", {"doc": "d", "history": "h"}, 5)  # refused
+
+    got = []
+
+    class Peer(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            got.append(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", port), Peer)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    for _ in range(100):
+        if got:
+            break
+        time.sleep(0.05)
+    server.shutdown()
+    assert got == [b'{"doc": "d", "history": "h"}']
