@@ -195,6 +195,9 @@ class ChatSpans:
         self.peers = [
             u.rstrip("/") for u in envs.VLLM_V1_SPANS_PEERS.split(",") if u.strip()
         ]
+        self._late: queue.Queue = queue.Queue()
+        if self.peers:
+            threading.Thread(target=self._retry_forever, daemon=True).start()
         self.sights = None
         if mode == "recurring":
             # the API server processes of one server share a parent
@@ -279,11 +282,11 @@ class ChatSpans:
             )
         return out[0]
 
-    def _tell(self, path: str, body: dict, timeout: float) -> None:
+    def _tell(self, path: str, body: dict, timeout: float, peers=None) -> None:
         headers = {"Content-Type": "application/json"}
         if envs.VLLM_API_KEY:
             headers["Authorization"] = f"Bearer {envs.VLLM_API_KEY}"
-        for u in self.peers:
+        for u in self.peers if peers is None else peers:
             try:
                 req = urllib.request.Request(
                     u + path, json.dumps(body).encode(), headers
@@ -291,6 +294,17 @@ class ChatSpans:
                 urllib.request.urlopen(req, timeout=timeout).close()
             except Exception as e:
                 logger.warning("SPANS: peer %s%s failed: %s", u, path, e)
+                if isinstance(getattr(e, "reason", None), OSError):
+                    self._late.put((time.time() + 600, u, path, body, timeout))
+
+    def _retry_forever(self):
+        # a peer that is still booting gets the message once it listens.
+        # Ceiling: a message is dropped after 10 minutes
+        while True:
+            until, u, path, body, timeout = self._late.get()
+            if time.time() < until:
+                time.sleep(1)
+                self._tell(path, body, timeout, [u])
 
     def share(self, ids: list[int], spans: list[tuple[int, int]]) -> None:
         """Copy every span not shared yet to the other engines, off the request."""
