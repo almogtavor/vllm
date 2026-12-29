@@ -742,3 +742,70 @@ def test_starved_waiting_holders_release_the_youngest():
     held["new"] = ([],)
     Scheduler._release_starved_holder(sched)
     sched._drop_request_kv.assert_not_called()
+
+
+def test_cacheblend_checks_every_span_and_ranks_them_together(monkeypatch):
+    """One no-write check row per reused span; the top rho of all span
+    tokens by V deviation is recomputed, wherever it sits."""
+    import torch
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from vllm.v1.attention.qcfuse import QCFuseImportanceCapturer
+    from vllm.v1.core.sched.gap_policy import CacheBlendPolicy, schedule_span_gaps
+    from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
+
+    monkeypatch.setattr(envs, "VLLM_V1_SPANS_ENABLED", True)
+    monkeypatch.setattr(envs, "VLLM_V1_SPANS_QCFUSE_CRITICAL_LAYERS", "1")
+    policy = GapPolicyFactory.create_policy("cacheblend", {"rho": 0.25})
+    assert isinstance(policy, CacheBlendPolicy)
+    D, S = PrefixHitSource.PD, PrefixHitSource.PIC
+    blocks = MagicMock()
+    blocks.get_block_ids.return_value = (list(range(11)),)
+    req = make_span_request(176, span_starts=[32, 96])
+    req.prefix_hit_sources = [D] * 2 + [S] * 8
+    req.status = None
+    sched = SimpleNamespace(
+        gap_policy=policy,
+        block_size=16,
+        max_num_scheduled_tokens=8192,
+        max_model_len=4096,
+        max_num_running_reqs=8,
+        running=[],
+        vllm_config=SimpleNamespace(model_config=None),
+        connector=None,
+        _merge_gaps=Scheduler._merge_gaps,
+        kv_cache_manager=SimpleNamespace(
+            allocate_slots=MagicMock(return_value=blocks),
+            get_blocks=MagicMock(return_value=blocks),
+        ),
+    )
+    queue = create_request_queue(SchedulingPolicy.FCFS)
+    queue.add_request(req)
+    out, nsched = [], {}
+    schedule_span_gaps(
+        sched, req, True, 160, 0, 160, MagicMock(), 8192, nsched, out, set(),
+        queue, create_request_queue(SchedulingPolicy.FCFS),
+    )
+    got = [(p.req_id, p.num_computed_tokens, p.spanfuse_span_blocks) for p in out]
+    assert got == [
+        ("gap_test.probe0", 32, [2, 3, 4, 5]),
+        ("gap_test.probe1", 96, [6, 7, 8, 9]),
+    ]
+    assert all(p.spanfuse_window == p.spanfuse_query_rows == 64 for p in out)
+    assert nsched == {"gap_test.probe0": 64, "gap_test.probe1": 64}
+    assert req.spanfuse_state == "inflight"
+    # budget = 25% of 128 span tokens = 2 blocks, both in the second span
+    dev = [0.0] * 160
+    dev[40] = 0.5
+    dev[100], dev[130] = 1.0, 0.9
+    assert policy._select(req, dev, 160) == [(96, 112), (128, 144)]
+    # the deviation is the squared L2 between this step's V and the cached V
+    cap = QCFuseImportanceCapturer(1, 64, "cpu")
+    kv = torch.randn(2, 4, 16, 2, 4)
+    cap.begin_step(torch.tensor([[3, 1, 2, 0]]), [(0, 0, 16, 32, [1], 16, None)])
+    fresh = kv[1, 1].clone()
+    fresh[5, 0, 0] += 2.0
+    cap.capture_deviation(fresh, kv)
+    assert cap.buffer[0].nonzero().flatten().tolist() == [21]
+    assert abs(cap.buffer[0, 21].item() - 4.0) < 1e-4

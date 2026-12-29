@@ -510,7 +510,9 @@ class Attention(nn.Module, AttentionLayerBase):
                 )
             if self.qcfuse_capture:
                 kv_cache_dummy_dep = qcfuse_capture_importance(
-                    query, kv_cache_dummy_dep, self.layer_name
+                    value if envs.VLLM_V1_SPANS_CACHEBLEND_ENABLE else query,
+                    kv_cache_dummy_dep,
+                    self.layer_name,
                 )
             unified_attention_with_output(
                 query,
@@ -534,7 +536,9 @@ class Attention(nn.Module, AttentionLayerBase):
                 )
             if self.qcfuse_capture:
                 kv_cache_dummy_dep = torch.ops.vllm.qcfuse_capture_importance(
-                    query, kv_cache_dummy_dep, encoded
+                    value if envs.VLLM_V1_SPANS_CACHEBLEND_ENABLE else query,
+                    kv_cache_dummy_dep,
+                    encoded,
                 )
             torch.ops.vllm.unified_attention_with_output(
                 query,
@@ -757,7 +761,10 @@ def qcfuse_capture_importance(
     layer_name = _resolve_layer_name(layer_name)
     attn_metadata, attn_layer, kv_cache, _ = get_attention_context(layer_name)
     capturer = get_qcfuse_capturer()
-    if capturer is not None:
+    if capturer is not None and envs.VLLM_V1_SPANS_CACHEBLEND_ENABLE:
+        # CACHEBLEND: the first argument carries this layer's fresh V
+        capturer.capture_deviation(query, kv_cache)
+    elif capturer is not None:
         # same per-layer RoPE the span kernel rotates K with (triton_attn.py)
         cos_sin_cache = getattr(attn_metadata, "cos_sin_cache", None)
         rotary_dim = getattr(attn_metadata, "rotary_dim", 0)

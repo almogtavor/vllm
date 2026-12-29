@@ -275,6 +275,7 @@ if TYPE_CHECKING:
     VLLM_V1_SPANS_QCFUSE_K_PER_SPAN: int = 0
     VLLM_V1_SPANS_NEIGHBOR_AWARE_ENABLE: bool = False
     VLLM_V1_SPANS_SPANFUSE_ENABLE: bool = False
+    VLLM_V1_SPANS_CACHEBLEND_ENABLE: bool = False
     VLLM_V1_SPANS_SPANFUSE_NORM_CHECK: bool = False
     VLLM_V1_SPANS_SPANFUSE_ANCHOR_BLOCKS: int = 1
     VLLM_V1_SPANS_SPANFUSE_SEED: bool = False
@@ -1786,6 +1787,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SPANFUSE: QCFuse with a current-query probe scored against span keys only
     "VLLM_V1_SPANS_SPANFUSE_ENABLE": lambda: (
         os.environ.get("VLLM_V1_SPANS_SPANFUSE_ENABLE", "False") == "True"
+    ),
+    # CACHEBLEND: rank span tokens by check-layer V deviation (needs SPANFUSE_ENABLE)
+    "VLLM_V1_SPANS_CACHEBLEND_ENABLE": lambda: (
+        os.environ.get("VLLM_V1_SPANS_CACHEBLEND_ENABLE", "False") == "True"
     ),
     # SPANFUSE: also score the full prefix and log the per-span top-K agreement
     "VLLM_V1_SPANS_SPANFUSE_NORM_CHECK": lambda: (

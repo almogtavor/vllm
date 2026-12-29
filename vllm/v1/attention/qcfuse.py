@@ -150,6 +150,27 @@ class QCFuseImportanceCapturer:
                 q, self._rope(k_ctx, pos, rope, raw), scale, q_pos, pos
             )
 
+    def capture_deviation(self, value, kv_cache) -> None:
+        """CACHEBLEND: squared L2 between fresh and cached V per span token."""
+        block_table = self.block_table
+        if not self.descs or block_table is None:
+            return
+        if kv_cache.dim() != 5 or 2 not in kv_cache.shape[:2]:
+            raise RuntimeError(
+                f"CacheBlend check cannot read this KV cache {tuple(kv_cache.shape)}"
+            )
+        val_cache = kv_cache[1] if kv_cache.shape[0] == 2 else kv_cache[:, 1]
+        bs = val_cache.shape[1]
+        for row, q_start, q_end, _, _, q_pos0, _ in self.descs:
+            if q_end <= q_start:
+                continue
+            pos = q_pos0 + torch.arange(q_end - q_start, device=value.device)
+            cached = val_cache[block_table[row, pos // bs].long(), pos % bs].float()
+            fresh = value[q_start:q_end].float().view_as(cached)
+            self.buffer[row, q_pos0 : q_pos0 + len(pos)] = (
+                (fresh - cached) ** 2
+            ).sum((1, 2))
+
     @staticmethod
     def _rope(k, pos, rope, raw=None):
         """Neox-rotate Q or K, cached at p - L, back to p (raw = L per position).

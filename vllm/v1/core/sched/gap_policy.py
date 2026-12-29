@@ -601,6 +601,21 @@ def _schedule_spanfuse_probe(
         b < len(sources) and sources[b] == PrefixHitSource.PIC for b in span_blocks
     ):
         return NO_SPAN_GAPS
+    if isinstance(sched.gap_policy, CacheBlendPolicy):
+        return _schedule_cacheblend_check(
+            sched,
+            request,
+            num_computed_tokens,
+            num_external_computed_tokens,
+            num_new_local_computed_tokens,
+            new_computed_blocks,
+            token_budget,
+            num_scheduled_tokens,
+            virtual_reqs_out,
+            virtual_gap_req_ids,
+            request_queue,
+            step_skipped_waiting,
+        )
     budgets = [
         (sched.gap_policy._budget(request, s, e), e - s)
         for s, e in ranges
@@ -841,6 +856,119 @@ def _schedule_spanfuse_span_probes(
         virtual_gap_req_ids.add(probe.req_id)
     logger.info(
         "SpanFuse per-span probe %s: %d sentences", request.request_id, len(probes)
+    )
+    request.spanfuse_state = "inflight"
+    request_queue.pop_request()
+    step_skipped_waiting.prepend_request(request)
+    return token_budget - work
+
+
+def _schedule_cacheblend_check(
+    sched: "Scheduler",
+    request: "Request",
+    num_computed_tokens: int,
+    num_external_computed_tokens: int,
+    num_new_local_computed_tokens: int,
+    new_computed_blocks,
+    token_budget: int,
+    num_scheduled_tokens: dict[str, int],
+    virtual_reqs_out: list[NewRequestData],
+    virtual_gap_req_ids: set[str],
+    request_queue,
+    step_skipped_waiting,
+):
+    """CacheBlend check: each reused span re-runs as no-write rows over the
+    request's own prefix, so the check layer sees its in-context V."""
+    bs = sched.block_size
+    sources = request.prefix_hit_sources or []
+    spans = [
+        (s, e // bs * bs)
+        for s, e in QCFusePolicy._span_ranges(request, num_computed_tokens)
+        if s not in request.spanfuse_settled
+        and e // bs * bs > s
+        and any(
+            sources[b] == PrefixHitSource.PIC
+            for b in range(s // bs, min(e // bs, len(sources)))
+        )
+    ]
+    miss = sched._merge_gaps(miss_gaps(request, bs) + request.spanfuse_miss_gaps)
+    # every check is a batch row; the input batch holds max_num_running_reqs
+    free = (
+        sched.max_num_running_reqs
+        - len(sched.running)
+        - len(virtual_reqs_out)
+        - len(miss)
+    )
+    if free < 1:
+        return None
+    room = sched.max_num_scheduled_tokens - sum(e - s for s, e in miss)
+    checks = []
+    for s, e in reversed(spans[-free:]):
+        if e - s <= room:
+            checks.append((s, e))
+            room -= e - s
+    checks.reverse()
+    if len(checks) < len(spans):
+        # ponytail: spans past the row/step limit stay unchecked; chunk the check if hit
+        logger.warning(
+            "CacheBlend: %d of %d spans unchecked in %s",
+            len(spans) - len(checks),
+            len(spans),
+            request.request_id,
+        )
+    if not checks:
+        request.qcfuse_importance = [0.0] * num_computed_tokens
+        return NO_SPAN_GAPS
+    work = sum(e - s for s, e in checks) + sum(e - s for s, e in miss)
+    if work > token_budget:
+        return None
+    blocks = sched.kv_cache_manager.allocate_slots(
+        request,
+        request.num_tokens - num_computed_tokens,
+        num_new_computed_tokens=num_new_local_computed_tokens,
+        new_computed_blocks=new_computed_blocks,
+        num_external_computed_tokens=num_external_computed_tokens,
+        delay_cache_blocks=True,
+        span_gaps=miss,
+    )
+    if blocks is None:
+        return None
+    request.prefix_hit_sources = [
+        PrefixHitSource.PD if s == PrefixHitSource.MISS else s for s in sources
+    ]
+    request.spanfuse_miss_gaps = miss
+    request.num_computed_tokens = num_computed_tokens
+    parent_nrd = NewRequestData.from_request(
+        request, sched.kv_cache_manager.get_blocks(request.request_id).get_block_ids()
+    )
+    if miss:
+        append_virtual_gap_reqs(
+            parent_nrd,
+            miss,
+            virtual_reqs_out,
+            virtual_gap_req_ids,
+            num_scheduled_tokens,
+        )
+    for j, (s, e) in enumerate(checks):
+        # window = the whole row, so the cached span KV is read and never rewritten
+        row = replace(
+            parent_nrd,
+            req_id=f"{request.request_id}.probe{j}",
+            parent_req_id=request.request_id,
+            num_computed_tokens=s,
+            is_spanfuse_probe=True,
+            spanfuse_span_blocks=list(range(s // bs, e // bs)),
+            spanfuse_window=e - s,
+            spanfuse_query_rows=e - s,
+        )
+        num_scheduled_tokens[row.req_id] = e - s
+        virtual_reqs_out.append(row)
+        virtual_gap_req_ids.add(row.req_id)
+    logger.info(
+        "CacheBlend check %s: %d spans, %d tokens",
+        request.request_id,
+        len(checks),
+        sum(e - s for s, e in checks),
     )
     request.spanfuse_state = "inflight"
     request_queue.pop_request()
@@ -1247,6 +1375,41 @@ class SpanFusePolicy(QCFusePolicy):
         return gaps
 
 
+class CacheBlendPolicy(SpanFusePolicy):
+    """CacheBlend: recompute the reused span tokens whose check-layer V
+    deviates most from their in-context V."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.anchor_blocks = 0
+
+    def _select(
+        self, request: "Request", importance: list[float], n: int
+    ) -> list[tuple[int, int]]:
+        # one ranking over all reused spans, as the paper ranks all context tokens
+        bs, settled = self.block_size, request.spanfuse_settled
+        toks, pad = request.prompt_token_ids, envs.VLLM_V1_SPANS_PAD_TOKEN
+        ranges = [
+            (s, min(e, len(importance)))
+            for s, e in self._span_ranges(request, n)
+            if s not in settled
+        ]
+        budget = self._budget(request, 0, sum(max(0, e - s) for s, e in ranges))
+        if budget <= 0:
+            return []
+        if self.granularity == "token":
+            cand = [t for s, e in ranges for t in range(s, e) if toks[t] != pad]
+            top = sorted(cand, key=lambda t: -importance[t])[:budget]
+            return [(t, t + 1) for t in sorted(top)]
+        blocks = [b for s, e in ranges for b in range(s // bs, e // bs)]
+        mass = {
+            b: sum(importance[i] for i in range(b * bs, (b + 1) * bs) if toks[i] != pad)
+            for b in blocks
+        }
+        top = sorted(blocks, key=lambda b: -mass[b])[: max(1, budget // bs)]
+        return [(b * bs, (b + 1) * bs) for b in sorted(top)]
+
+
 class GapPolicyFactory:
     """Factory for creating GapPolicy instances from configuration."""
 
@@ -1256,6 +1419,7 @@ class GapPolicyFactory:
         "qcfuse": QCFusePolicy,
         "neighbor_aware": NeighborAwarePolicy,
         "spanfuse": SpanFusePolicy,
+        "cacheblend": CacheBlendPolicy,
     }
 
     @classmethod
