@@ -588,6 +588,31 @@ def _schedule_spanfuse_probe(
             len(ranges),
             request.request_id,
         )
+        # DIAG only, never merged: which copy of the span block is missing
+        try:
+            from itertools import groupby
+
+            pool = sched.kv_cache_manager.block_pool
+            ngroups = len(sched.kv_cache_manager.kv_cache_config.kv_cache_groups)
+            for s, e in cold:
+                lo, hi = s // bs, min(cdiv(e, bs), len(sources))
+                rle = " ".join(
+                    f"{int(k)}x{len(list(v))}"
+                    for k, v in groupby(sources[max(lo - 8, 0) : hi + 8])
+                )
+                b0 = next(b for b in range(lo, hi) if sources[b] == PrefixHitSource.MISS)
+                nmiss = sum(sources[b] == PrefixHitSource.MISS for b in range(lo, hi))
+                have = [
+                    int(pool.get_cached_block(request.block_hashes[b0], [g]) is not None)
+                    for g in range(ngroups)
+                ]
+                logger.info(
+                    "SFDIAG %s span=(%d,%d) blocks=(%d,%d) nsrc=%d nmiss=%d first_miss=+%d groups=%s otf=%s rle[%d:]=%s",
+                    request.request_id, s, e, lo, hi, len(sources), nmiss, b0 - lo,
+                    have, request.spanfuse_otf_warmed, max(lo - 8, 0), rle,
+                )
+        except Exception as ex:
+            logger.info("SFDIAG failed %r", ex)
     # a seed is this request's own in-context copy: repairing it would recompute the same KV
     request.spanfuse_settled |= {s for s, _ in cold} | request.spanfuse_seeded
     request.spanfuse_miss_gaps = cold
