@@ -515,7 +515,22 @@ class KVCacheCoordinator(ABC):
                     own = request.spanfuse_seed and src == PrefixHitSource.PD and b * bs >= first
                     pd = request.pd_block_hashes[b] if own and b < len(request.pd_block_hashes) else None
                     blocks = self.block_pool.get_cached_block(key, swa, pd)
-                    if blocks is None:
+                    shared = None
+                    if (
+                        blocks is None
+                        and src == PrefixHitSource.PD
+                        and b * bs >= first
+                        and not request.spanfuse_seed
+                    ):
+                        # a private copy that lost its window blocks falls back to the shared copy
+                        key = request.block_hashes[b]
+                        shared = self.block_pool.get_cached_block(key, full + swa)
+                    if shared is not None:
+                        for g, blk in zip(full + swa, shared):
+                            computed[g][b] = blk
+                        sources[b], keys[b] = PrefixHitSource.PIC, key
+                        changed = True
+                    elif blocks is None:
                         miss(b)
                         changed = True
                     else:

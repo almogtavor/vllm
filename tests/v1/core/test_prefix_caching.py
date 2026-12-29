@@ -4541,7 +4541,86 @@ def test_spanfuse_broken_shared_span_is_cut_for_rewarm(monkeypatch):
         r = req(rid, agent)
         _, n = manager.get_computed_blocks(r)
         assert (n, r.spanfuse_rewarm) == (hit, {5 * bs})
-    # after the warm-up step the lookup is not cut again
+    # the warm-up step: span blocks cached under the plain keys, then all freed
+    blocks, n = manager.get_computed_blocks(r)
+    manager.allocate_slots(r, 8 * bs - n, n, blocks, delay_cache_blocks=True)
+    for g, held in enumerate(manager.coordinator.get_blocks("b")):
+        manager.block_pool.cache_blocks_under_hashes(
+            held[5:8], r.block_hashes[5:8], g
+        )
+    manager.free(r)
     r.spanfuse_otf_warmed = True
     _, n = manager.get_computed_blocks(r)
     assert (n, r.spanfuse_rewarm) == (8 * bs, None)
+
+
+def test_spanfuse_private_copy_without_window_blocks_uses_shared_copy(monkeypatch):
+    """A privately repaired span block whose sliding-window copy left the cache
+    falls back to the shared copy; the span is not warmed again."""
+    import vllm.envs as envs
+    from vllm.v1.core.kv_cache_utils import PrefixHitSource
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
+    monkeypatch.setattr(envs, "VLLM_V1_SPANS_ENABLED", True)
+    monkeypatch.delenv("VLLM_PREFIX_CACHE_RETENTION_INTERVAL", raising=False)
+    init_none_hash(sha256)
+    bs, H, P, S = 16, 3, 6, 12
+    manager = make_kv_cache_manager(
+        make_kv_cache_config_hybrid_model(bs, 512, sliding_window_blocks=2),
+        max_model_len=8192,
+        hash_block_size=bs,
+    )
+    manager.coordinator.spanfuse_only = True
+    pool = manager.block_pool
+
+    def req(rid, agent, mid, span=50000):
+        sp = SamplingParams(
+            max_tokens=17,
+            extra_args={"span_starts": [P * bs], "cross_span_starts": [(P + S) * bs]},
+        )
+        sp.update_from_generation_config({}, eos_token_id=100)
+        ids = [agent + i for i in range(H * bs)]
+        ids += [mid + i for i in range(H * bs, P * bs)]
+        ids += list(range(span, span + S * bs))
+        ids += [mid + 20000 + i for i in range(6 * bs + 1)]
+        return Request(
+            request_id=rid,
+            prompt_token_ids=ids,
+            sampling_params=sp,
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(bs, sha256),
+        )
+
+    def run(r, upto=None):
+        blocks, n = manager.get_computed_blocks(r)
+        manager.allocate_slots(r, (upto or r.num_tokens) - n, n, blocks)
+        manager.free(r)
+
+    run(req("warm", 1000, 1000))
+    run(req("pre", 1000, 7000, span=90000), upto=P * bs)
+    r = req("b", 1000, 7000)
+    # private repaired copies at three span positions, in every group
+    kpos = [P + S - 1, P + S - 3, P + S - 5]
+    s = req("scratch", 3000, 3000, span=70000)
+    blocks, n = manager.get_computed_blocks(s)
+    manager.allocate_slots(s, s.num_tokens - n, n, blocks, delay_cache_blocks=True)
+    for g, held in enumerate(manager.coordinator.get_blocks("scratch")):
+        pool.cache_blocks_under_hashes(
+            held[:3], [r.pd_block_hashes[b] for b in kpos], g
+        )
+    manager.free(s)
+    _, n = manager.get_computed_blocks(r)
+    assert n == (P + S) * bs
+    assert [r.prefix_hit_sources[b] for b in kpos] == [PrefixHitSource.PD] * 3
+    # the sliding-window copies of the private blocks leave the cache first
+    for g, m in enumerate(manager.coordinator.single_type_managers):
+        if isinstance(m, SlidingWindowManager):
+            for b in kpos:
+                key = make_block_hash_with_group_id(r.pd_block_hashes[b], g)
+                pool._maybe_evict_cached_block(
+                    pool.cached_block_hash_to_block.get_one_block(key)
+                )
+    r2 = req("b2", 1000, 7000)
+    _, n = manager.get_computed_blocks(r2)
+    assert (n, r2.spanfuse_rewarm) == ((P + S) * bs, None)
+    assert r2.prefix_hit_sources[kpos[0]] == PrefixHitSource.PIC
