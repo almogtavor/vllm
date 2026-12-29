@@ -147,6 +147,8 @@ class Request:
         self.spanfuse_settled: set[int] = set()
         # SPANFUSE: the cold tail spans were encoded on the fly, once per request
         self.spanfuse_otf_warmed = False
+        # SPANFUSE: span starts the lookup cut out of the hit to warm their shared copy again
+        self.spanfuse_rewarm: set[int] | None = None
         # SPANFUSE: span starts this request encoded in context as the seed copy
         self.spanfuse_seeded: set[int] = set()
         # SPANDELTA-KNN: the lookup's plan for the first shared span, see delta_classify

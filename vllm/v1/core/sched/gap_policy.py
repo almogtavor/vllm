@@ -314,6 +314,7 @@ def _schedule_spanfuse_otf_warm(
         (s, e // bs * bs)
         for s, e in QCFusePolicy._span_ranges(request, request.num_tokens)
         if s >= num_computed_tokens and s % bs == 0 and e // bs * bs > s
+        if request.spanfuse_rewarm is None or s in request.spanfuse_rewarm
     ]
     if not spans or num_external_computed_tokens:
         return NO_SPAN_GAPS

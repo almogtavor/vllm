@@ -4297,3 +4297,251 @@ def test_delta_knn_roles(monkeypatch, hybrid):
     again = req(2)
     _, n = manager.get_computed_blocks(again)
     assert again.delta_role is None and n == 5 * bs
+
+
+@pytest.mark.spans
+@pytest.mark.parametrize("lost", ["full", "sliding", "both"])
+def test_spanfuse_cold_span_recompute_is_found_next_step(monkeypatch, lost):
+    """A span recomputed in context is a full hit at the same agent's next step."""
+    import vllm.envs as envs
+    from vllm.v1.core.kv_cache_utils import PrefixHitSource
+
+    monkeypatch.setattr(envs, "VLLM_V1_SPANS_ENABLED", True)
+    monkeypatch.delenv("VLLM_PREFIX_CACHE_RETENTION_INTERVAL", raising=False)
+    bs = 16
+    manager = make_kv_cache_manager(
+        make_kv_cache_config_hybrid_model(bs, 512, sliding_window_blocks=2),
+        max_model_len=8192,
+        hash_block_size=bs,
+    )
+    manager.coordinator.spanfuse_only = True
+    M = PrefixHitSource.MISS
+
+    def req(rid, more):
+        # 5 prefix blocks, a 3-block span, later history, one suffix token
+        sp = SamplingParams(
+            max_tokens=17,
+            extra_args={"span_starts": [5 * bs], "cross_span_starts": [8 * bs]},
+        )
+        sp.update_from_generation_config({}, eos_token_id=100)
+        return Request(
+            request_id=rid,
+            prompt_token_ids=list(range((14 + more) * bs + 1)),
+            sampling_params=sp,
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(bs, sha256),
+        )
+
+    warm = req("warm", 0)
+    blocks, n = manager.get_computed_blocks(warm)
+    manager.allocate_slots(warm, warm.num_tokens - n, n, blocks)
+    groups = [
+        list(m.req_to_blocks["warm"])
+        for m in manager.coordinator.single_type_managers
+    ]
+    manager.free(warm)
+    pool = manager.block_pool
+    for g, held in enumerate(groups):
+        if lost == "both" or (lost == "full") == (g == 0):
+            pool._maybe_evict_cached_block(held[6])
+
+    r = req("r", 0)
+    blocks, n = manager.get_computed_blocks(r)
+    print("STEP1", lost, n // bs, [str(s)[-4:] for s in r.prefix_hit_sources])
+    if M in r.prefix_hit_sources:
+        manager.allocate_slots(
+            r, r.num_tokens - n, n, blocks, span_gaps=[(5 * bs, 8 * bs)]
+        )
+    else:
+        manager.allocate_slots(r, r.num_tokens - n, n, blocks)
+    manager.free(r)
+
+    r2 = req("r2", 2)
+    blocks, n = manager.get_computed_blocks(r2)
+    print("STEP2", lost, n // bs, [str(s)[-4:] for s in r2.prefix_hit_sources])
+    assert M not in r2.prefix_hit_sources[:14]
+
+
+@pytest.mark.spans
+@pytest.mark.parametrize("path", ["split", "delayed"])
+@pytest.mark.parametrize("lost", ["full", "sliding", "both"])
+def test_spanfuse_cold_span_two_step_recompute(monkeypatch, lost, path):
+    """Same check when the recompute spans two scheduler steps."""
+    from types import SimpleNamespace
+
+    import vllm.envs as envs
+    from vllm.v1.core.kv_cache_utils import PrefixHitSource
+    from vllm.v1.core.sched.gap_policy import _cache_rewritten_misses
+
+    monkeypatch.setattr(envs, "VLLM_V1_SPANS_ENABLED", True)
+    monkeypatch.delenv("VLLM_PREFIX_CACHE_RETENTION_INTERVAL", raising=False)
+    bs = 16
+    manager = make_kv_cache_manager(
+        make_kv_cache_config_hybrid_model(bs, 512, sliding_window_blocks=2),
+        max_model_len=8192,
+        hash_block_size=bs,
+    )
+    manager.coordinator.spanfuse_only = True
+    M = PrefixHitSource.MISS
+    sched = SimpleNamespace(block_size=bs, kv_cache_manager=manager)
+
+    def req(rid, more):
+        sp = SamplingParams(
+            max_tokens=17,
+            extra_args={"span_starts": [5 * bs], "cross_span_starts": [8 * bs]},
+        )
+        sp.update_from_generation_config({}, eos_token_id=100)
+        return Request(
+            request_id=rid,
+            prompt_token_ids=list(range((14 + more) * bs + 1)),
+            sampling_params=sp,
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(bs, sha256),
+        )
+
+    warm = req("warm", 0)
+    blocks, n = manager.get_computed_blocks(warm)
+    manager.allocate_slots(warm, warm.num_tokens - n, n, blocks)
+    groups = [
+        list(m.req_to_blocks["warm"]) for m in manager.coordinator.single_type_managers
+    ]
+    manager.free(warm)
+    for g, held in enumerate(groups):
+        if lost == "both" or (lost == "full") == (g == 0):
+            manager.block_pool._maybe_evict_cached_block(held[6])
+
+    r = req("r", 0)
+    # the in-hit recompute path is only left for a request whose warm-up step already ran
+    r.spanfuse_otf_warmed = True
+    blocks, n = manager.get_computed_blocks(r)
+    assert M in r.prefix_hit_sources
+    span = (5 * bs, 8 * bs)
+    if path == "split":
+        manager.allocate_slots(r, 0, n, blocks, span_gaps=[(5 * bs, 6 * bs)])
+        manager.allocate_slots(r, 0, span_gaps=[(6 * bs, 8 * bs)])
+    else:
+        manager.allocate_slots(
+            r, 1, n, blocks, delay_cache_blocks=True, span_gaps=[span]
+        )
+        r.prefix_hit_sources = [
+            PrefixHitSource.PD if s == M else s for s in r.prefix_hit_sources
+        ]
+        r.spanfuse_miss_gaps = [span]
+        work = [span, (9 * bs, 10 * bs)]
+        manager.allocate_slots(r, 0, span_gaps=work)
+        _cache_rewritten_misses(sched, r, work)
+    manager.allocate_slots(r, r.num_tokens - n)
+    manager.free(r)
+
+    r2 = req("r2", 2)
+    blocks, n = manager.get_computed_blocks(r2)
+    print("STEP2", path, lost, n // bs, [int(s) for s in r2.prefix_hit_sources])
+    assert M not in r2.prefix_hit_sources[:14]
+
+
+@pytest.mark.spans
+@pytest.mark.parametrize("gap", [False, True])
+def test_spanfuse_span_recompute_pool_draw(monkeypatch, gap):
+    """Counts the fresh blocks one whole-span recompute draws from the pool."""
+    import vllm.envs as envs
+
+    monkeypatch.setattr(envs, "VLLM_V1_SPANS_ENABLED", True)
+    monkeypatch.delenv("VLLM_PREFIX_CACHE_RETENTION_INTERVAL", raising=False)
+    bs = 16
+    manager = make_kv_cache_manager(
+        make_kv_cache_config_hybrid_model(bs, 512, sliding_window_blocks=2),
+        max_model_len=8192,
+        hash_block_size=bs,
+    )
+    manager.coordinator.spanfuse_only = True
+    pool = manager.block_pool
+
+    def req(rid):
+        sp = SamplingParams(
+            max_tokens=17,
+            extra_args={"span_starts": [5 * bs], "cross_span_starts": [25 * bs]},
+        )
+        sp.update_from_generation_config({}, eos_token_id=100)
+        return Request(
+            request_id=rid,
+            prompt_token_ids=list(range(45 * bs + 1)),
+            sampling_params=sp,
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(bs, sha256),
+        )
+
+    drawn = []
+    real = pool.get_new_blocks
+    monkeypatch.setattr(
+        pool, "get_new_blocks", lambda *a, **k: (drawn.append(a[0]), real(*a, **k))[1]
+    )
+    warm = req("warm")
+    blocks, n = manager.get_computed_blocks(warm)
+    manager.allocate_slots(warm, warm.num_tokens - n, n, blocks)
+    cold = sum(drawn)
+    manager.free(warm)
+    drawn.clear()
+
+    r = req("r")
+    blocks, n = manager.get_computed_blocks(r)
+    if gap:
+        manager.allocate_slots(r, 0, n, blocks, span_gaps=[(5 * bs, 25 * bs)])
+        manager.allocate_slots(r, r.num_tokens - n)
+    else:
+        manager.allocate_slots(r, r.num_tokens - n, n, blocks)
+    print(
+        "DRAW gap", gap,
+        "groups", len(manager.coordinator.single_type_managers),
+        "cold_prefill", cold, "this_step", sum(drawn), drawn,
+    )
+
+
+@pytest.mark.spans
+def test_spanfuse_broken_shared_span_is_cut_for_rewarm(monkeypatch):
+    """A warmed span that lost a block is cut out of the hit so it is warmed again."""
+    import vllm.envs as envs
+
+    monkeypatch.setattr(envs, "VLLM_V1_SPANS_ENABLED", True)
+    monkeypatch.delenv("VLLM_PREFIX_CACHE_RETENTION_INTERVAL", raising=False)
+    bs = 16
+    manager = make_kv_cache_manager(
+        make_kv_cache_config_hybrid_model(bs, 512, sliding_window_blocks=2),
+        max_model_len=8192,
+        hash_block_size=bs,
+    )
+    manager.coordinator.spanfuse_only = True
+
+    def req(rid, agent):
+        sp = SamplingParams(
+            max_tokens=17,
+            extra_args={"span_starts": [5 * bs], "cross_span_starts": [8 * bs]},
+        )
+        sp.update_from_generation_config({}, eos_token_id=100)
+        ids = [agent + i for i in range(5 * bs)] + list(range(5 * bs, 8 * bs))
+        return Request(
+            request_id=rid,
+            prompt_token_ids=ids + [agent + i for i in range(6 * bs + 1)],
+            sampling_params=sp,
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(bs, sha256),
+        )
+
+    warm = req("warm", 0)
+    blocks, n = manager.get_computed_blocks(warm)
+    manager.allocate_slots(warm, warm.num_tokens - n, n, blocks)
+    groups = [
+        list(m.req_to_blocks["warm"])
+        for m in manager.coordinator.single_type_managers
+    ]
+    manager.free(warm)
+    for held in groups:
+        manager.block_pool._maybe_evict_cached_block(held[6])
+
+    for rid, agent, hit in (("a", 0, 5 * bs), ("b", 7000, 0)):
+        r = req(rid, agent)
+        _, n = manager.get_computed_blocks(r)
+        assert (n, r.spanfuse_rewarm) == (hit, {5 * bs})
+    # after the warm-up step the lookup is not cut again
+    r.spanfuse_otf_warmed = True
+    _, n = manager.get_computed_blocks(r)
+    assert (n, r.spanfuse_rewarm) == (8 * bs, None)

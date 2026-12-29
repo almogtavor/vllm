@@ -539,6 +539,32 @@ class KVCacheCoordinator(ABC):
             for c in computed:
                 del c[cut:]
             del sources[cut:]
+        request.spanfuse_rewarm = None
+        if (
+            self.spanfuse_only
+            and not request.spanfuse_seed
+            and not request.spanfuse_otf_warmed
+        ):
+            hit = len(sources) * bs
+            parts = {
+                s: sources[s // bs : (e or request.num_tokens) // bs]
+                for s, e in request.pic_token_ranges
+                if s % bs == 0
+            }
+            broken = {
+                s
+                for s, p in parts.items()
+                if PrefixHitSource.MISS in p and PrefixHitSource.PD not in p
+            }
+            if broken:
+                # a shared span that lost a block is warmed again whole; upgrade path: warm only the lost blocks
+                request.spanfuse_rewarm = broken | {s for s in parts if s >= hit}
+                cut = min(broken) // bs
+                while cut and sources[cut - 1] == PrefixHitSource.MISS:
+                    cut -= 1
+                for c in computed:
+                    del c[cut:]
+                del sources[cut:]
         request.delta_role = None
         if knn:
             self._delta_classify(request, computed, sources, plain, bs)
