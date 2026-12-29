@@ -4193,6 +4193,56 @@ def test_span_lookup_skips_sliding_copies_spanfuse_never_recomputes(
 
 
 @pytest.mark.spans
+@pytest.mark.parametrize("budget", [0, 64])
+def test_span_lookup_zero_budget_span_keeps_history(monkeypatch, budget):
+    """A span with no repair budget is never recomputed, so history that lost its
+    sliding-window copy stays a hit."""
+    import vllm.envs as envs
+    from vllm.v1.core.kv_cache_utils import PrefixHitSource
+
+    monkeypatch.setattr(envs, "VLLM_V1_SPANS_ENABLED", True)
+    monkeypatch.delenv("VLLM_PREFIX_CACHE_RETENTION_INTERVAL", raising=False)
+    bs = 16
+    manager = make_kv_cache_manager(
+        make_kv_cache_config_hybrid_model(bs, 64, sliding_window_blocks=2),
+        max_model_len=8192,
+        hash_block_size=bs,
+    )
+    manager.coordinator.spanfuse_only = True
+    manager.coordinator.span_budget = lambda r, s, e: budget
+    D, P, M = PrefixHitSource.PD, PrefixHitSource.PIC, PrefixHitSource.MISS
+
+    def req(rid):
+        # 8 history blocks, a 3-block span, 6 blocks of later text, one suffix token
+        sp = SamplingParams(
+            max_tokens=17,
+            extra_args={"span_starts": [8 * bs], "cross_span_starts": [11 * bs]},
+        )
+        sp.update_from_generation_config({}, eos_token_id=100)
+        return Request(
+            request_id=rid,
+            prompt_token_ids=list(range(17 * bs + 1)),
+            sampling_params=sp,
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(bs, sha256),
+        )
+
+    warm = req("warm")
+    blocks, n = manager.get_computed_blocks(warm)
+    manager.allocate_slots(warm, warm.num_tokens - n, n, blocks)
+    held = list(manager.coordinator.single_type_managers[1].req_to_blocks["warm"])
+    manager.free(warm)
+    for blk in held[:8]:
+        if not blk.is_null:
+            manager.block_pool._maybe_evict_cached_block(blk)
+
+    r = req("r")
+    _, n = manager.get_computed_blocks(r)
+    assert n == 17 * bs
+    assert r.prefix_hit_sources == [M if budget else D] * 8 + [P] * 9
+
+
+@pytest.mark.spans
 def test_remove_skipped_blocks_passes_interleaved_nulls():
     """The sliding-window cursor frees held blocks that sit behind span-lookup nulls."""
     bs = 16

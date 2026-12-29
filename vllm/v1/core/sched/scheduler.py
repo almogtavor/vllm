@@ -300,6 +300,8 @@ class Scheduler(SchedulerInterface):
         self.kv_cache_manager.coordinator.spanfuse_only = isinstance(
             self.gap_policy, SpanFusePolicy
         )
+        if isinstance(self.gap_policy, SpanFusePolicy):
+            self.kv_cache_manager.coordinator.span_budget = self.gap_policy._budget
         # Bind GPU block pool to the KV connector. This must happen after
         # kv_cache_manager is constructed so block_pool is available.
         if self.connector is not None:
