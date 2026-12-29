@@ -26,10 +26,11 @@ from pydantic import BaseModel, Field
 
 from vllm import envs
 from vllm.logger import init_logger
+from vllm.sampling_params import SamplingParams
 
 logger = init_logger(__name__)
 
-MODES = ("tool_outputs", "recurring")
+MODES = ("tool_outputs", "recurring", "foreign")
 
 
 def pad_tokens(tokens: list[int], pad: int, bs: int) -> list[int]:
@@ -205,6 +206,11 @@ class ChatSpans:
                     "/v1/spans/seen", {"doc": doc, "history": history}, 5
                 ),
             )
+        # foreign: tool_outputs, and a new span is first read inside other conversations
+        self.reads = max(1, envs.VLLM_V1_SPANS_DELTA_ANCHORS) if mode == "foreign" else 0
+        self._convs: OrderedDict[str, tuple[list[int], list]] = OrderedDict()
+        # one entry per distinct span, never dropped; upgrade to an LRU if it grows
+        self._read: dict[bytes, asyncio.Future] = {}
         self._share_kv = envs.VLLM_V1_SPANS_SHARE_KV
         self._shared: set[str] = set()
         self._tasks: set[asyncio.Task] = set()
@@ -245,10 +251,12 @@ class ChatSpans:
                 continue  # an earlier copy in this prompt is exact in-context KV
             seen.add(doc)
             ranges.append((i, cur))
-        if not ranges:
-            return None
         ids, spans = layout(full, ranges, self.bs, self.pad)
-        if len(ids) >= max_model_len:
+        if not ranges or len(ids) >= max_model_len:
+            ids, spans = full, []
+        if self.reads:
+            await self._foreign(conversation, engine_input, ids, spans, max_model_len)
+        if not spans:
             return None
         engine_input["prompt_token_ids"] = ids
         starts = [s for s, _ in spans]
@@ -261,6 +269,53 @@ class ChatSpans:
             extra["qcfuse_query_starts"] = [e for _, e in spans]
             extra["spanfuse_query_stripped"] = True
         return extra, spans
+
+    async def _foreign(self, conversation, engine_input, ids, spans, max_len):
+        """Read each new span of this prompt inside other conversations first,
+        so the reader's own read reuses a copy that a foreign context encoded."""
+        head = [_text(x.get("content")) for x in conversation[:2]]
+        me = hashlib.sha1(json.dumps(head).encode()).hexdigest()
+        for s, e in spans:
+            key = hashlib.sha1(str(ids[s:e]).encode()).digest()
+            if key not in self._read:
+                self._read[key] = asyncio.ensure_future(
+                    self._read_in(me, engine_input, ids[s:e], max_len)
+                )
+            await self._read[key]
+        self._convs[me] = (ids, spans)
+        self._convs.move_to_end(me)
+        if len(self._convs) > 64:
+            self._convs.popitem(last=False)
+
+    async def _read_in(self, me: str, engine_input, block: list[int], max_len: int):
+        done = 0
+        # newest first: its KV is the likeliest to be cached still
+        for conv in [c for c in reversed(self._convs) if c != me]:
+            if done == self.reads:
+                break
+            f_ids, f_spans = self._convs[conv]
+            n = len(f_ids) // self.bs * self.bs
+            ids = f_ids[:n] + block + (f_ids[n:] or [self.pad])
+            if len(ids) >= max_len:
+                continue
+            starts = [s for s, _ in f_spans] + [n]
+            ends = [e for _, e in f_spans] + [n + len(block)]
+            extra = {
+                "span_starts": starts,
+                "cross_span_starts": [e for e in ends if e not in starts],
+            }
+            rid = f"span-foreign-{hashlib.sha1(str(ids).encode()).hexdigest()[:16]}"
+            async for _ in self.engine_client.generate(
+                {**engine_input, "prompt_token_ids": ids},
+                SamplingParams(max_tokens=1, extra_args=extra),
+                rid,
+            ):
+                pass
+            done += 1
+        logger.info(
+            "SPANS foreign read: %d span tokens in %d of %d other conversations",
+            len(block), done, self.reads,
+        )
 
     # ------------------------------------------------------------ KV sharing
 
