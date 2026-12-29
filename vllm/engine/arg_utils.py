@@ -6,6 +6,7 @@ import copy
 import dataclasses
 import functools
 import json
+import os
 import sys
 from collections.abc import Callable
 from dataclasses import MISSING, asdict, dataclass, fields, is_dataclass
@@ -2062,6 +2063,9 @@ class EngineArgs:
         gap_policy_name = self.gap_policy_name
         if gap_policy_name is None and envs.VLLM_V1_SPANS_CACHEBLEND_ENABLE:
             gap_policy_name = "cacheblend"
+        elif gap_policy_name == "cacheblend":
+            # the attention hook in the worker processes reads this env
+            os.environ["VLLM_V1_SPANS_CACHEBLEND_ENABLE"] = "True"
         elif gap_policy_name is None and envs.VLLM_V1_SPANS_SPANFUSE_ENABLE:
             gap_policy_name = "spanfuse"
         elif gap_policy_name is None and envs.VLLM_V1_SPANS_NEIGHBOR_AWARE_ENABLE:
