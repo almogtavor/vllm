@@ -40,6 +40,7 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.gap_policy import (
     NO_SPAN_GAPS,
+    GapsSameStep,
     GapPolicy,
     GapPolicyFactory,
     QCFusePolicy,
@@ -858,7 +859,13 @@ class Scheduler(SchedulerInterface):
                         request_queue,
                         step_skipped_waiting,
                     )
-                    if gap_result is not NO_SPAN_GAPS:
+                    if isinstance(gap_result, GapsSameStep):
+                        # the gap allocation took the hit blocks: go on as the deferred step would
+                        token_budget = int(gap_result)
+                        new_computed_blocks = self.kv_cache_manager.empty_kv_cache_blocks
+                        num_new_local_computed_tokens = num_external_computed_tokens = 0
+                        request.prefix_hit_sources = None
+                    elif gap_result is not NO_SPAN_GAPS:
                         if gap_result is None:
                             break
                         token_budget = gap_result
