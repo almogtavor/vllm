@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Sequence
 
+from vllm import envs
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
@@ -550,7 +551,11 @@ class SingleTypeKVCacheManager(ABC):
         # candidates, while cached blocks stay behind them as best-effort
         # prefix-cache entries.
         self.num_nulled_blocks[request_id] = max(lo, num_skipped_blocks)
-        self.block_pool.free_blocks(removed_cached_blocks)
+        # SPANS seed mode: copies left of a prompt's last window serve no later
+        # step of an append-only session, so they go first
+        self.block_pool.free_blocks(
+            removed_cached_blocks, prepend=envs.VLLM_V1_SPANS_SPANFUSE_SEED
+        )
         self.block_pool.free_blocks(removed_uncached_blocks, prepend=True)
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:

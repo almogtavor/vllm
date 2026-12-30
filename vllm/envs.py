@@ -294,6 +294,7 @@ if TYPE_CHECKING:
     VLLM_V1_SPANS_PEERS: str = ""
     VLLM_V1_SPANS_SHARE_KV: bool = True
     VLLM_V1_SPANS_DELTA: bool = False
+    VLLM_V1_SPANS_DELTA_ANCHORS: int = 0
 
     VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY: bool = False
     VLLM_WEIGHT_OFFLOADING_DISABLE_UVA: bool = False
@@ -1848,6 +1849,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SPANDELTA: honor the per-request sd_snap / sd_patch args (span KV correction)
     "VLLM_V1_SPANS_DELTA": lambda: (
         os.environ.get("VLLM_V1_SPANS_DELTA", "False") == "True"
+    ),
+    # SPANDELTA-KNN: in-context copies kept per span (>= 2 turns the blend on)
+    "VLLM_V1_SPANS_DELTA_ANCHORS": lambda: int(
+        os.environ.get("VLLM_V1_SPANS_DELTA_ANCHORS", "0")
     ),
     "VLLM_V1_SPANS_NEIGHBOR_AWARE_ENABLE": lambda: (
         os.environ.get("VLLM_V1_SPANS_NEIGHBOR_AWARE_ENABLE", "False") == "True"

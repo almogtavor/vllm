@@ -149,6 +149,9 @@ class Request:
         self.spanfuse_otf_warmed = False
         # SPANFUSE: span starts this request encoded in context as the seed copy
         self.spanfuse_seeded: set[int] = set()
+        # SPANDELTA-KNN: the lookup's plan for the first shared span, see delta_classify
+        self.delta_role: tuple | None = None
+        self.delta_rounds = 0
 
         if pooling_params is not None:
             # Pooling models.

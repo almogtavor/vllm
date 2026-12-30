@@ -258,6 +258,8 @@ class SchedulerOutput:
     new_block_ids_to_zero: list[int] | None = None
     # SPANSHIFT: (req, span_starts, block idx, blind ids, fresh ids) per gap swap
     spanshift_pairs: list[tuple] | None = None
+    # SPANDELTA-KNN: ("rep", id, prefix blocks) / ("blend", dst, anchors, rep ids, prefix)
+    span_delta_ops: list[tuple] | None = None
 
     # Dynamic speculative decoding: optimal K chosen by scheduler.
     # Number of spec tokens to schedule for the next step.

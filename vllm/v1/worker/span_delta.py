@@ -15,7 +15,76 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 FIT_LAYER = 1  # first layer whose KV depends on the context
+KNN_TAU = 0.5  # softmax temperature, relative to the mean distance
+MAX_REPS = 8192
 ALPHA_MAX = 2.0
+
+
+def rep_weights(
+    target: torch.Tensor, reps: list[torch.Tensor], reduce=None
+) -> list[float]:
+    """Softmax weights by cosine closeness of the reader's prefix to each copy's.
+    reduce sums the products over TP head shards, so every worker agrees."""
+    r = torch.stack(reps)
+    s = torch.stack([r @ target, (r * r).sum(1), (target @ target).expand(len(r))])
+    if reduce is not None:
+        s = reduce(s)
+    dist = 1 - s[0] / (s[1] * s[2]).sqrt().clamp_min(1e-8)
+    return torch.softmax(-dist / (KNN_TAU * dist.mean() + 1e-12), 0).tolist()
+
+
+def serve(
+    kv_caches, ops: list[tuple], reps: dict, rep_layers=None, reduce=None
+) -> None:
+    """SPANDELTA-KNN serving. ("rep", id, prefix blocks) stores a copy's prefix
+    representation; ("blend", dst, copies, rep ids, prefix blocks) writes the
+    weighted mean of a span's in-context copies into dst. Copies sit at
+    span-relative positions, so they are averaged without rotation."""
+    if not ops:
+        return
+    # prefix block ids come from a full-attention group, so read them there
+    rep_layers = rep_layers or kv_caches
+    mid = rep_layers[len(rep_layers) // 2]
+    blocks_first = mid.dim() == 5 and mid.shape[1] == 2
+
+    def rep(ids):
+        # mean V of the prefix blocks, middle layer
+        if not ids or not blocks_first:
+            return None
+        return mid[ids][:, 1].float().mean((0, 1)).flatten()
+
+    for op in ops:
+        if op[0] == "rep":
+            reps[op[1]] = rep(op[2])
+            if len(reps) > MAX_REPS:
+                del reps[next(iter(reps))]
+            continue
+        _, dst, copies, ids, pre = op
+        target, known = rep(pre), [reps.get(i) for i in ids]
+        have = [j for j, r in enumerate(known) if r is not None]
+        knn = target is not None and len(have) >= 2
+        # a copy without a prefix was encoded without context: it carries no delta
+        w = [0.0] * len(copies) if have else [1 / len(copies)] * len(copies)
+        wk = rep_weights(target, [known[j] for j in have], reduce) if knn else None
+        for n, j in enumerate(have):
+            w[j] = wk[n] if knn else 1 / len(have)
+        seen = set()
+        for layer in kv_caches:
+            if id(layer) in seen:
+                continue
+            seen.add(id(layer))
+            acc = sum(wj * layer[c].float() for wj, c in zip(w, copies))
+            layer[dst] = acc.to(layer.dtype)
+        logger.info(
+            "SpanDelta: %d blocks blended, weights %s%s",
+            len(dst),
+            [round(x, 3) for x in w],
+            ""
+            if knn and len(have) == len(copies)
+            else f" (no prefix representation: reader {target is None},"
+            f" copies {[i for i, r in zip(ids, known) if r is None]},"
+            f" of them stored empty {[i for i in ids if i in reps and reps[i] is None]})",
+        )
 
 
 def fit_alpha(

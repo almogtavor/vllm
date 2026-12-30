@@ -3943,6 +3943,49 @@ def test_seed_drops_a_span_that_hits_only_its_header(monkeypatch, seed):
 
 
 @pytest.mark.spans
+@pytest.mark.parametrize("cold_span", [False, True])
+def test_seed_lookup_ends_at_a_hole_before_a_cold_span(monkeypatch, cold_span):
+    """A seed encodes a cold span in its real context, so text missing before it
+    must be computed first: the lookup ends at the first hole. With no cold span
+    ahead the hits behind the hole stay."""
+    import vllm.envs as envs
+
+    monkeypatch.setattr(envs, "VLLM_V1_SPANS_ENABLED", True)
+    bs = 16
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(bs, 64), max_model_len=8192, hash_block_size=bs
+    )
+
+    def req(rid, text, tail):
+        args = {"span_starts": [4 * bs], "cross_span_starts": [6 * bs]}
+        if tail:
+            args = {"span_starts": [4 * bs, 7 * bs], "cross_span_starts": [6 * bs]}
+        sp = SamplingParams(max_tokens=17, extra_args=args)
+        sp.update_from_generation_config({}, eos_token_id=100)
+        ids = list(range(2 * bs)) + text + list(range(1000, 1000 + 2 * bs))
+        ids += list(range(3000, 3000 + bs)) + tail + [7]
+        r = Request(
+            request_id=rid,
+            prompt_token_ids=ids,
+            sampling_params=sp,
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(bs, sha256),
+        )
+        r.spanfuse_seed = True
+        return r
+
+    first = req("first", list(range(500, 500 + 2 * bs)), [])
+    blocks, n = manager.get_computed_blocks(first)
+    manager.allocate_slots(first, first.num_tokens - n, n, blocks)
+    manager.free(first)
+
+    tail = list(range(2000, 2000 + 2 * bs)) if cold_span else []
+    other = req("other", list(range(600, 600 + 2 * bs)), tail)
+    _, n = manager.get_computed_blocks(other)
+    assert n == (2 * bs if cold_span else 6 * bs)
+
+
+@pytest.mark.spans
 def test_spanfuse_probe_miss_copies_stay_private(monkeypatch):
     """A delayed probe swaps its MISS blocks to fresh hash-less copies that the
     repair step rewrites in place, so no other prefix may ever hit them."""
@@ -4079,6 +4122,77 @@ def test_span_lookup_hybrid_sliding_window(monkeypatch):
 
 
 @pytest.mark.spans
+@pytest.mark.parametrize("spanfuse", [False, True])
+def test_span_lookup_skips_sliding_copies_spanfuse_never_recomputes(
+    monkeypatch, spanfuse
+):
+    """Under SpanFuse a lost sliding-window copy of later text, or of the rest of
+    a span its pd hit settled, no longer turns the block MISS."""
+    import vllm.envs as envs
+    from vllm.v1.core.kv_cache_utils import PrefixHitSource
+
+    monkeypatch.setattr(envs, "VLLM_V1_SPANS_ENABLED", True)
+    monkeypatch.delenv("VLLM_PREFIX_CACHE_RETENTION_INTERVAL", raising=False)
+    bs = 16
+    manager = make_kv_cache_manager(
+        make_kv_cache_config_hybrid_model(bs, 64, sliding_window_blocks=2),
+        max_model_len=8192,
+        hash_block_size=bs,
+    )
+    manager.coordinator.spanfuse_only = spanfuse
+    D, P, M = PrefixHitSource.PD, PrefixHitSource.PIC, PrefixHitSource.MISS
+
+    def req(rid):
+        # 5 prefix blocks, a 3-block span, 6 blocks of later text, one suffix token
+        sp = SamplingParams(
+            max_tokens=17,
+            extra_args={"span_starts": [5 * bs], "cross_span_starts": [8 * bs]},
+        )
+        sp.update_from_generation_config({}, eos_token_id=100)
+        return Request(
+            request_id=rid,
+            prompt_token_ids=list(range(14 * bs + 1)),
+            sampling_params=sp,
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(bs, sha256),
+        )
+
+    warm = req("warm")
+    blocks, n = manager.get_computed_blocks(warm)
+    manager.allocate_slots(warm, warm.num_tokens - n, n, blocks)
+    groups = [
+        list(m.req_to_blocks["warm"])
+        for m in manager.coordinator.single_type_managers
+    ]
+    manager.free(warm)
+    pool = manager.block_pool
+
+    # later text far from any recompute lost its sliding-window copy
+    pool._maybe_evict_cached_block(groups[1][10])
+    r = req("r")
+    blocks, n = manager.get_computed_blocks(r)
+    if spanfuse:
+        assert n == 14 * bs and r.prefix_hit_sources == [D] * 5 + [P] * 9
+        assert blocks.blocks[1][10].is_null and not blocks.blocks[0][10].is_null
+    else:
+        assert r.prefix_hit_sources[10] == M
+
+    # the span head is repaired under this prefix: the span is settled
+    for g, held in enumerate(groups):
+        pool._maybe_evict_cached_block(held[5])
+        pool.cache_blocks_under_hashes([held[5]], [r.pd_block_hashes[5]], g)
+    pool._maybe_evict_cached_block(groups[1][6])
+    r2 = req("r2")
+    blocks, n = manager.get_computed_blocks(r2)
+    if spanfuse:
+        assert n == 14 * bs and r2.prefix_hit_sources == [D] * 6 + [P] * 8
+        # only the window before the suffix is read
+        assert [b.is_null for b in blocks.blocks[1]] == [True] * 12 + [False] * 2
+    else:
+        assert r2.prefix_hit_sources[6] == M
+
+
+@pytest.mark.spans
 def test_remove_skipped_blocks_passes_interleaved_nulls():
     """The sliding-window cursor frees held blocks that sit behind span-lookup nulls."""
     bs = 16
@@ -4095,3 +4209,91 @@ def test_remove_skipped_blocks_passes_interleaved_nulls():
     swa.remove_skipped_blocks("x", 5 * bs)
     assert swa.req_to_blocks["x"][:4] == [null] * 4
     assert manager.block_pool.get_num_free_blocks() == free + 2
+
+
+@pytest.mark.spans
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_delta_knn_roles(monkeypatch, hybrid):
+    """SPANDELTA-KNN: the first reader seeds the shared copy, the next ones add
+    in-context copies, and a reader after that is told to blend them. With
+    several KV cache groups a copy holds the span's blocks of every group."""
+    import vllm.envs as envs
+
+    monkeypatch.setattr(envs, "VLLM_V1_SPANS_ENABLED", True)
+    monkeypatch.setattr(envs, "VLLM_V1_SPANS_DELTA_ANCHORS", 3)
+    bs = 16
+    cfg = (
+        make_kv_cache_config_hybrid_model(bs, 64, sliding_window_blocks=1)
+        if hybrid
+        else make_kv_cache_config(bs, 64)
+    )
+    manager = make_kv_cache_manager(cfg, max_model_len=8192, hash_block_size=bs)
+    co, pool = manager.coordinator, manager.block_pool
+
+    def req(i):
+        sp = SamplingParams(
+            max_tokens=17,
+            extra_args={"span_starts": [2 * bs], "cross_span_starts": [5 * bs]},
+        )
+        sp.update_from_generation_config({}, eos_token_id=100)
+        r = Request(
+            request_id=str(i),
+            prompt_token_ids=[9] * bs + [i] * bs + list(range(1000, 1000 + 3 * bs)) + [7],
+            sampling_params=sp,
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(bs, sha256),
+        )
+        r.spanfuse_seed = True
+        return r
+
+    def encode(r, keys):
+        blocks, n = manager.get_computed_blocks(r)
+        manager.allocate_slots(r, 5 * bs - n, n, blocks, delay_cache_blocks=True)
+        groups = co.get_blocks(r.request_id)
+        for g, mine in enumerate(groups):
+            pool.cache_blocks_under_hashes(
+                mine[n // bs : 2], r.block_hashes[n // bs : 2], g
+            )
+            pool.cache_blocks_under_hashes(mine[2:5], keys[2:5], g)
+        copy = [b for mine in groups for b in mine[2:5]]
+        assert not any(b.is_null for b in copy)
+        co.delta_register(r, copy, 5)
+        return copy
+
+    co.delta_step = 1
+    first = req(1)
+    manager.get_computed_blocks(first)
+    assert first.delta_role is None
+    shared = encode(first, first.block_hashes)
+
+    co.delta_step = 2
+    second = req(2)
+    manager.get_computed_blocks(second)
+    assert second.delta_role == ("anchor", 2 * bs, 5 * bs)
+    own = encode(second, second.pd_block_hashes)
+
+    third = req(3)
+    manager.get_computed_blocks(third)
+    assert third.delta_role == ("anchor", 2 * bs, 5 * bs)
+    more = encode(third, third.pd_block_hashes)
+
+    # a copy written in this step is not read yet
+    fourth = req(4)
+    manager.get_computed_blocks(fourth)
+    assert fourth.delta_role is None
+
+    co.delta_step = 3
+    _, n = manager.get_computed_blocks(fourth)
+    role = fourth.delta_role
+    # the shared first block stays a hit, the reader's own new text is cut off with the span
+    assert role[:3] == ("blend", 2 * bs, 5 * bs) and n == bs
+    assert [[b.block_id for b in a] for a in role[3]] == [
+        [b.block_id for b in c] for c in (shared, own, more)
+    ]
+    assert role[4] == [1, 2, 3]
+
+    # the copy's own reader hits it under its private keys and needs no round
+    manager.free(second)
+    again = req(2)
+    _, n = manager.get_computed_blocks(again)
+    assert again.delta_role is None and n == 5 * bs

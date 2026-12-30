@@ -1300,6 +1300,16 @@ class GPUModelRunner(
             static_forward_context=(self.compilation_config.static_forward_context),
         )
 
+    def _delta_rep_layers(self) -> list[torch.Tensor]:
+        """KV tensors of the first full-attention group (all layers if none)."""
+        ctx = self.compilation_config.static_forward_context
+        for g in self.kv_cache_config.kv_cache_groups:
+            spec = g.kv_cache_spec
+            spec = next(iter(getattr(spec, "kv_cache_specs", {}).values()), spec)
+            if isinstance(spec, FullAttentionSpec):
+                return [ctx[n].kv_cache for n in g.layer_names]
+        return self.kv_caches
+
     def _zero_block_ids(self, block_ids: list[int]) -> None:
         """Zero the KV cache memory for the given block IDs."""
         if hasattr(self, "_kv_block_zeroer"):
@@ -1352,6 +1362,18 @@ class GPUModelRunner(
         # stale NaN/data from corrupting attention or SSM computation.
         if scheduler_output.new_block_ids_to_zero:
             self._zero_block_ids(scheduler_output.new_block_ids_to_zero)
+        if scheduler_output.span_delta_ops:
+            from vllm.v1.worker import span_delta
+
+            if not hasattr(self, "_delta_reps"):
+                self._delta_reps: dict[int, torch.Tensor | None] = {}
+            span_delta.serve(
+                self.kv_caches,
+                scheduler_output.span_delta_ops,
+                self._delta_reps,
+                self._delta_rep_layers(),
+                get_tp_group().all_reduce,
+            )
 
         # Free the cached encoder outputs.
         for mm_hash in scheduler_output.free_encoder_mm_hashes:
