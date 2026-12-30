@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
 from vllm import envs
@@ -107,6 +107,8 @@ class KVCacheCoordinator(ABC):
         self.delta_step = self.delta_reps = 0
         # SPANS: set by the scheduler when SpanFuse is the gap policy
         self.spanfuse_only = False
+        # SPANS: SpanFuse's repair budget in tokens for span [start, end) of a request
+        self.span_budget: Callable[[Request, int, int], int] = lambda r, s, e: 1
 
         # KV cache group indices that get the EAGLE last-block drop.
         self.eagle_group_ids: set[int] = {
@@ -494,9 +496,13 @@ class KVCacheCoordinator(ABC):
             stale: set[int] = set()
             if self.spanfuse_only:
                 for s, e in request.pic_token_ranges:
-                    end = (e or request.num_tokens) // bs
-                    r = range(s // bs, min(len(sources), end))
-                    if all(sources[x] != PrefixHitSource.PD for x in r):
+                    e = e or request.num_tokens
+                    r = range(s // bs, min(len(sources), e // bs))
+                    # a span with no repair budget is never recomputed
+                    if (
+                        all(sources[x] != PrefixHitSource.PD for x in r)
+                        and self.span_budget(request, s, e) > 0
+                    ):
                         stale.update(r)
 
             def redo(b: int) -> bool:
