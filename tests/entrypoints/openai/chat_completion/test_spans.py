@@ -93,3 +93,35 @@ def test_sights_sync_between_processes_through_the_file(tmp_path):
         time.sleep(0.05)
     assert b.recurring("h2", "doc") is True
     assert len(told) == 1
+
+
+def test_foreign_reads_a_new_span_inside_another_conversation(monkeypatch, tmp_path):
+    cs = _chat_spans(monkeypatch, tmp_path, "foreign")
+    sent = []
+
+    async def generate(prompt, params, request_id):
+        sent.append((prompt["prompt_token_ids"], params.extra_args))
+        yield None
+
+    cs.engine_client.generate = generate
+    doc = "a tool output that is long enough to fill several blocks"
+
+    other = {"type": "token", "prompt_token_ids": list(range(500, 540))}
+    conv = [{"role": "user", "content": "another task"}]
+    assert asyncio.run(cs.mark(conv, other, 10_000)) is None
+
+    conv, mine = _request("my task", doc)
+    extra, bounds = asyncio.run(cs.mark(conv, mine, 10_000))
+    block = mine["prompt_token_ids"][bounds[0][0] : bounds[0][1]]
+    n = 40 // BS * BS
+    assert sent == [
+        (
+            list(range(500, 500 + n)) + block + list(range(500 + n, 540)),
+            {"span_starts": [n], "cross_span_starts": [n + len(block)]},
+        )
+    ]
+    # the reader's own prompt is unchanged, and a known span is not read again
+    assert extra["span_starts"] == [bounds[0][0]]
+    conv, again = _request("my task", doc)
+    asyncio.run(cs.mark(conv, again, 10_000))
+    assert len(sent) == 1
