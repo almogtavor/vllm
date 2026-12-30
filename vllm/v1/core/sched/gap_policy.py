@@ -30,6 +30,10 @@ logger = init_logger(__name__)
 NO_SPAN_GAPS = object()
 
 
+class GapsSameStep(int):
+    """Remaining budget; the parent is scheduled in the step its gaps run in."""
+
+
 def split_gaps_for_budget(
     gaps: list[tuple[int, int]], token_budget: int, block_size: int
 ) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
@@ -235,6 +239,9 @@ def schedule_span_gaps(
         virtual_gap_req_ids,
         num_scheduled_tokens,
     )
+    if not remaining_gaps:
+        # each layer writes the gap KV before any row attends, so the parent prefills now
+        return GapsSameStep(token_budget - gap_overhead)
     request_queue.pop_request()
     step_skipped_waiting.prepend_request(request)
     return token_budget - gap_overhead
