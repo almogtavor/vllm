@@ -727,6 +727,17 @@ class Worker(WorkerBase):
             else:
                 self.model_runner._dummy_sampler_run(hidden_states=last_hidden_states)
 
+        if envs.VLLM_V1_SPANS_ENABLED and not self.use_v2_model_runner:
+            # span mode: compile the no-span prefill attention variant before serving
+            self.model_runner._spans_no_raw_k = True
+            self.model_runner._dummy_run(
+                num_tokens=16,
+                skip_eplb=True,
+                cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                force_attention=True,
+            )
+            self.model_runner._spans_no_raw_k = False
+
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
