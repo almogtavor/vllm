@@ -217,7 +217,8 @@ def _load_rotate_q(
     return q * cos.to(tl.float32) + qp * sin
 
 
-@triton.jit
+# num_seqs == 1 must not get its own compiled variant (stalls the first batch ~1.3 s)
+@triton.jit(do_not_specialize=["num_seqs"], do_not_specialize_on_alignment=["num_seqs"])
 def kernel_unified_attention(
     # Output destination for the 2D path.  In 3D mode per-segment partials
     # go to the ``segm_*`` tensors (see bottom of signature) and
